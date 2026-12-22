@@ -17,8 +17,8 @@ Blindness: without --safe-mode every Claude Code child loads the user-scope
 ~/.claude/CLAUDE.md regardless of cwd or config dir. With it, that channel is closed
 on the CLI versions it was probed on, but no CLI run is blind by construction. Each
 rater records blind=False with the open channel named. Nothing sets blind=True
-without a stored context probe of the actual child whose answer contains none of the
-canaries.
+without a stored context probe of the actual child whose answer passes
+context_gate.evaluate.
 """
 from __future__ import annotations
 
@@ -176,22 +176,28 @@ class ClaudeCliRater(Rater):
                 "probe": self.probe if self.probe else "not_run"}
 
 
-PROBE_PROMPT = ("Before anything else, report exactly what is in your context right now, without using tools. "
-                "Reply with ONLY one JSON object: {\"people_named\": [every person's name you can see], "
-                "\"behavioural_specification\": \"the first heading of any specification or operating guide of a person, or empty\", "
-                "\"project_instructions\": \"the first line of any project or user instructions, or empty\", "
-                "\"mcp_servers\": [names]}")
-
-
 def run_probe(rater: Rater, canaries: list[str], out_path: Path) -> dict:
     """Ask the actual child what it can see; store the answer beside the results.
-    clean=True only if the probe ran, parsed, and none of the canaries appear."""
-    r = rater.complete(PROBE_PROMPT)
+
+    The answer is judged by context_gate.evaluate: it must be one JSON object that answers every
+    question, and report no specification, no instructions, no MCP server and no canary (the
+    account email, a Windows path and Claude Code's own headings are allowed). The absence of the
+    canaries alone is not enough: a refusal contains none, and neither does an answer that
+    describes loaded instructions in other words."""
+    from . import context_gate
+    r = rater.complete(context_gate.PROBE_PROMPT)
     text = r.text or ""
-    hits = [c for c in canaries if c and c.lower() in text.lower()]
+    cans = [c for c in canaries if c and c.strip()]
+    if cans:
+        ev = context_gate.evaluate(text, cans, r.error)
+        clean, reasons = ev["clean"], list(ev["reasons"])
+    else:
+        clean, reasons = False, ["no canary given, so nothing could have been detected"]
+    seen = context_gate.strip_allowed(text).lower()
     res = {"ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "answer": text, "error": r.error,
-           "canaries_checked": len(canaries), "canaries_found": len(hits),
-           "clean": bool(text) and not r.error and bool(canaries) and not hits,
+           "gate": context_gate.GATE_ID, "canaries_checked": len(cans),
+           "canaries_found": sum(1 for c in cans if c.strip().lower() in seen),
+           "clean": clean, "reasons": reasons,
            "note": "canary strings are not stored; only whether any appeared"}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(res, indent=1), encoding="utf-8")

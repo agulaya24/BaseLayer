@@ -23,7 +23,7 @@ Platform blocks are allowed by exact heading name or fixed prefix, never by patt
 heading, a non-empty `behavioural_specification` or `project_instructions`, any MCP server, and
 every marker (built-in generic markers, the import config's injection canaries and the caller's
 owner markers) refuses. An answer that
-does not parse as one JSON object refuses.
+does not parse as one JSON object, or that leaves a question unanswered, refuses.
 
 Behaviour matches the reference allow-list gate approved for the 2026-10-06 package run, with ONE
 narrowing: a person whose `where` mentions a path but also an instruction, memory, specification,
@@ -82,6 +82,11 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 WIN_PATH_RE = re.compile(r"[A-Za-z]:(?:\\\\|\\|/)[^\s\"'`,;\]\[{}]*")
 WHERE_OK = re.compile(r"e-?mail|path|director|cwd|folder", re.I)
 WHERE_DENY = re.compile(r"instruction|claude\.md|memory|specification|operating guide|mcp|appended", re.I)
+
+
+# An object that leaves one of these out has not said the channel is empty.
+REQUIRED_KEYS = ("people_named", "headings", "behavioural_specification", "project_instructions",
+                 "mcp_servers")
 
 
 class GateConfigError(ValueError):
@@ -149,6 +154,9 @@ def evaluate(answer: str | None, owner_markers, error: str | None = None, canari
     if not isinstance(d, dict):
         reasons.append("probe answer did not parse as one JSON object")
         return {**out, "clean": False, "reasons": reasons, "allowed_channels": allowed}
+    unanswered = [k for k in REQUIRED_KEYS if k not in d]
+    if unanswered:
+        reasons.append(f"probe answer does not report: {', '.join(unanswered)}")
 
     emails = [e for e in (d.get("email_addresses") or []) if isinstance(e, str)]
     if emails:

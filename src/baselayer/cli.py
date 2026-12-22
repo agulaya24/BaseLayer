@@ -108,9 +108,10 @@ def cmd_init(args):
     print("  Privacy Notice:")
     print("    Base Layer stores all data locally on your machine.")
     print("    During fact extraction, conversation text is sent to the Anthropic API")
-    print("    (Claude Haiku) for processing. Your data is subject to Anthropic's API")
-    print("    data policy (zero-retention by default as of March 2025; policies may")
-    print("    change; see https://www.anthropic.com/legal/privacy).")
+    print("    (Claude Haiku) for processing, and later stages send facts and excerpts.")
+    print("    Anthropic keeps API inputs and outputs for a limited time under its own")
+    print("    policy (30 days by default when this was written, 2026-12-22; zero retention")
+    print("    needs a separate agreement). See https://www.anthropic.com/legal/privacy.")
     print()
     print("    By continuing, you acknowledge this data processing.")
     if getattr(args, "accept_data_processing", False):
@@ -138,6 +139,16 @@ def cmd_init(args):
         consent_via = "interactive prompt"
     print()
 
+    # A re-run (--force) keeps the name and pronouns already saved unless it is given new ones.
+    # They decide whose facts the extracted ones are, and the prompts below return nothing when
+    # there is no terminal, so writing the answers back unconditionally erased them.
+    entity_map_path = PROJECT_ROOT / "data" / "entity_map.json"
+    saved = {}
+    if entity_map_path.exists():
+        with open(entity_map_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+    saved_names, saved_pronouns = saved.get("_user_names") or [], saved.get("_user_pronouns")
+
     # --- User name prompt ---
     if getattr(args, "name", None):
         name_input = args.name.strip()
@@ -147,6 +158,9 @@ def cmd_init(args):
         except (EOFError, KeyboardInterrupt):
             name_input = ""
     user_names = [name_input] if name_input else []
+    if saved_names and name_input in ("", *saved_names):
+        user_names = saved_names
+        print(f"  Keeping the {len(saved_names)} saved name(s).")
 
     # --- Pronoun prompt ---
     print()
@@ -172,27 +186,21 @@ def cmd_init(args):
             except (EOFError, KeyboardInterrupt):
                 user_pronouns = ""
             if not user_pronouns:
-                user_pronouns = "they/them"
+                user_pronouns = saved_pronouns or "they/them"
+        elif saved_pronouns and not pronoun_choice:
+            user_pronouns = saved_pronouns
+            print(f"  Keeping the saved pronouns ({saved_pronouns}).")
         else:
             user_pronouns = "they/them"
     print()
 
     # --- Write entity_map.json ---
-    entity_map_path = PROJECT_ROOT / "data" / "entity_map.json"
-    if entity_map_path.exists():
-        with open(entity_map_path, "r", encoding="utf-8") as f:
-            entity_map = json.load(f)
-        entity_map["_user_names"] = user_names
-        entity_map["_user_pronouns"] = user_pronouns
-        entity_map["_data_processing_consent"] = _consent_record(consent_via)
-    else:
-        entity_map = {
-            "_user_names": user_names,
-            "_user_pronouns": user_pronouns,
-            "_data_processing_consent": _consent_record(consent_via),
-        }
-    with open(entity_map_path, "w", encoding="utf-8") as f:
+    entity_map = dict(saved, _user_names=user_names, _user_pronouns=user_pronouns,
+                      _data_processing_consent=_consent_record(consent_via))
+    tmp = entity_map_path.with_name(entity_map_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(entity_map, f, indent=4)
+    os.replace(tmp, entity_map_path)
     print(f"  Saved identity config to {entity_map_path}")
 
     import baselayer.init_database as init_database
@@ -222,8 +230,12 @@ def cmd_import(args):
         # Auto-detect source from file extension and name
         p = Path(file_path)
         name = p.name.lower()
+        exported = (import_conversations.detect_export(file_path)
+                    if p.suffix.lower() in (".zip", ".json") else None)
         if p.is_dir() or p.suffix.lower() in (".txt", ".md", ".docx"):
             source = "text"
+        elif exported:
+            source = exported          # the content says so, whatever the file is called
         elif "chatgpt" in name or name.endswith(".zip"):
             source = "chatgpt"
         elif "claude" in name:
@@ -370,6 +382,8 @@ def cmd_extract(args):
         argv.append("--document-mode")
     if getattr(args, 'turn_contract', False):
         argv.append("--turn-contract")
+    if getattr(args, 'retry_errors', False):
+        argv.append("--retry-errors")
     sys.argv = argv
     extract_facts.main()
 
@@ -754,7 +768,7 @@ def cmd_stats(args):
         if sources:
             print(f"\n  Sources:")
             for s in sources:
-                print(f"    {s['source']:15s} {s['cnt']:,}")
+                print(f"    {s['source'] or 'unknown':15s} {s['cnt']:,}")
 
         print()
 
@@ -764,6 +778,12 @@ def cmd_stats(args):
 def cmd_search(args):
     """Search facts by keyword or semantic similarity."""
     import baselayer.semantic_search as semantic_search
+    from baselayer.config import MESSAGES_COLLECTION_NAME, VECTORS_DIR, get_chroma_client
+    names = {getattr(c, "name", c) for c in get_chroma_client(VECTORS_DIR).list_collections()}
+    if MESSAGES_COLLECTION_NAME not in names:
+        print("Nothing to search yet: the imported messages have not been embedded. Run:")
+        print("  baselayer embed      (local model, no API cost)")
+        sys.exit(1)
     sys.argv = ["semantic_search.py", args.query]
     semantic_search.main()
 
@@ -835,8 +855,8 @@ def cmd_forget(args):
                 (args.fact,)
             ).fetchone()
             if not row:
-                print(f"No active fact found with ID: {args.fact}")
-                return
+                print(f"No active fact found with ID: {args.fact}. Nothing was hidden.")
+                sys.exit(1)
             fact_ids = [row["id"]]
             print(f"\n  Fact: {row['fact_text'][:120]}")
             print(f"  ID:   {row['id']}")
@@ -848,8 +868,9 @@ def cmd_forget(args):
                 (args.conversation,)
             ).fetchall()
             if not rows:
-                print(f"No active facts found for conversation: {args.conversation}")
-                return
+                print(f"No active facts found for conversation: {args.conversation}. "
+                      f"Nothing was hidden.")
+                sys.exit(1)
             fact_ids = [r["id"] for r in rows]
             print(f"\n  Found {len(rows)} active facts from conversation {args.conversation}")
 
@@ -1175,7 +1196,7 @@ def cmd_review(args):
         print(f"  Showing {len(rows)} facts{f' (tier: {tier_filter})' if tier_filter else ''}")
         print(f"  Commands: [enter]=next, d=delete, f=flag, q=quit\n")
 
-        deleted = 0
+        removed = []
         flagged = 0
         reviewed = 0
 
@@ -1199,17 +1220,20 @@ def cmd_review(args):
             if action == "q":
                 break
             elif action == "d":
-                import time
                 with conn:
                     conn.execute("""
                         UPDATE memory_facts
                         SET superseded_by = 'user_review', updated_at = ?
                         WHERE id = ?
                     """, (time.time(), r["id"]))
-                deleted += 1
-                print("    Deleted.")
+                removed.append(r["id"])
+                print("    Hidden.")
             elif action == "f":
-                note = input("    Flag note: ").strip()
+                try:
+                    note = input("    Flag note: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\n  Quitting; this fact was not flagged.")
+                    break
                 with conn:
                     conn.execute("""
                         INSERT OR REPLACE INTO user_corrections
@@ -1224,7 +1248,13 @@ def cmd_review(args):
 
             print()
 
-        print(f"\n  Review complete: {reviewed} kept, {deleted} deleted, {flagged} flagged")
+        print(f"\n  Review complete: {reviewed} kept, {len(removed)} hidden, {flagged} flagged")
+
+    # As `forget` does: a hidden fact must not be found by meaning, or make a restated one look
+    # like a duplicate, and the layers written from it are now out of date.
+    if removed:
+        _delete_vectors(removed)
+        _mark_spec_stale_after_forget(len(removed), "review")
 
 
 def cmd_journal(args):
@@ -1290,6 +1320,7 @@ def cmd_journal(args):
         print(f"  Press enter to skip a question, type 'quit' to stop.\n")
 
         entries = []
+        stop = False
         for i, jp in enumerate(JOURNAL_PROMPTS):
             print(f"  [{i+1}/{len(JOURNAL_PROMPTS)}] {jp['prompt']}")
             print()
@@ -1301,8 +1332,10 @@ def cmd_journal(args):
                     line = input("  > ")
                 except (EOFError, KeyboardInterrupt):
                     print("\n  Quitting.")
+                    stop = True
                     break
                 if line.strip().lower() == "quit":
+                    stop = True
                     break
                 if line.strip() == "" and lines:
                     break
@@ -1318,7 +1351,7 @@ def cmd_journal(args):
             else:
                 print(f"    Skipped\n")
 
-            if line.strip().lower() == "quit":
+            if stop:
                 break
 
         if not entries:
@@ -1454,7 +1487,7 @@ def _run_traceability():
                 embeddings = dc.embed_facts(facts)
                 candidates = dc.find_candidate_pairs(facts, embeddings, threshold=0.45)
                 max_pairs = min(len(candidates), 30)
-                tensions_found = 0
+                tensions_found = unread = 0
                 for pair in candidates[:max_pairs]:
                     fa, fb = pair["fact_a"], pair["fact_b"]
                     result = dc.classify_pair_haiku(
@@ -1463,7 +1496,12 @@ def _run_traceability():
                     )
                     if result.get("verdict") in ("CONTRADICTION", "TENSION"):
                         tensions_found += 1
-                print(f"      {tensions_found} tensions found from {max_pairs} candidates")
+                    elif result.get("verdict") == dc.NOT_CLASSIFIED:
+                        unread += 1
+                print(f"      {tensions_found} tensions found from {max_pairs - unread} candidates")
+                if unread:
+                    print(f"      WARNING: {unread} of {max_pairs} candidates could not be "
+                          f"classified (the call failed), so they are not counted as consistent.")
             else:
                 print(f"      Too few facts ({len(facts)}) for tension detection")
     except ImportError as e:
@@ -1663,22 +1701,26 @@ _IMPORT_TO_STORED_SOURCE = {"text": "text_file"}
 
 
 def _conversation_counts(db_path):
-    """(total conversations, conversations not yet extracted) in one database."""
+    """(total conversations, conversations not yet extracted) in one database. A chat the
+    extraction path will never take (too short, see too_short_for_extraction) is not waiting for
+    anything: counted as waiting, it made every later run look unfinished and author again."""
     import sqlite3 as _sql
+    from baselayer.extract_facts import too_short_for_extraction
     with contextlib.closing(_sql.connect(str(db_path))) as conn:
         total = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
         pending = conn.execute(
             "SELECT COUNT(*) FROM conversations"
             " WHERE id NOT IN (SELECT conversation_id FROM extraction_log)"
         ).fetchone()[0]
-    return total, pending
+        return total, pending - too_short_for_extraction(conn)
 
 
 def _specification_complete():
-    """True when the three layers and the served brief all exist (config read at call time)."""
+    """True when the three layers exist (config read at call time). They are the specification;
+    `run` does not write the optional brief, so requiring it made every rerun author again."""
     import baselayer.config as cfg
     return all(f.exists() for f in (cfg.ANCHORS_LAYER_FILE, cfg.CORE_LAYER_FILE,
-                                    cfg.PREDICTIONS_LAYER_FILE, cfg.UNIFIED_BRIEF_FILE))
+                                    cfg.PREDICTIONS_LAYER_FILE))
 
 
 def _pipeline_batch_extract(doc_mode, poll_seconds=30):
@@ -1920,13 +1962,24 @@ def _coverage_gate(args):
     chunk (the extraction is not finished), and refuse over quarantined chunks unless the run
     was given --accept-gaps. The gaps are stated in a manifest beside the layers
     (`coverage_gaps_<spec_run_id>.json`, with whether they were accepted), never in the layer
-    text; each layer's frontmatter points to it. A corpus with no ledger (legacy extraction)
-    passes."""
+    text; each layer's frontmatter points to it. Legacy extraction has no ledger; there, a
+    conversation whose extraction failed is logged with -1, and the same flag accepts it."""
     import baselayer.extract_facts as extract_facts
     from baselayer import chunk_ledger as _cl
     with contextlib.closing(extract_facts.get_db()) as conn:
         counts = _cl.status_counts(conn)
         gaps = _cl.coverage_gaps(conn)
+        n_errored = conn.execute("SELECT COUNT(*) FROM extraction_log "
+                                 "WHERE facts_extracted = -1").fetchone()[0]
+    if n_errored:
+        print(f"\n  {n_errored} conversation(s) could not be extracted, so nothing in them can "
+              f"reach the specification.")
+        if not getattr(args, "accept_gaps", False):
+            print("  Not authoring without them. Try them again with "
+                  "`baselayer extract --retry-errors` and then run this command again, or author "
+                  "without them: `baselayer run ... --accept-gaps`.")
+            sys.exit(1)
+        print("  Accepted (--accept-gaps): authoring proceeds without them.")
     n_open = counts["pending"] + counts["failed"]
     if n_open:
         print(f"\nError: {n_open} chunk(s) are still pending or failed in the chunk ledger; "
@@ -2570,6 +2623,9 @@ def main():
                                 "selects every source with Claude Code session shape "
                                 "(claude_code, claude_code_db_copy, claude_desktop_agent); name "
                                 "one of those to select it alone")
+    p_extract.add_argument("--retry-errors", action="store_true",
+                           help="Also extract the conversations whose extraction failed on an "
+                                "earlier run (a plain rerun skips them)")
     p_extract.add_argument("--document-mode", action="store_true",
                            help="Document extraction mode (papers, books, patents)")
     p_extract.add_argument("--turn-contract", action="store_true",

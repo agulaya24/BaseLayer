@@ -26,6 +26,7 @@ import io
 import os
 import time
 import argparse
+import re
 import uuid
 import zipfile
 from pathlib import Path
@@ -165,22 +166,63 @@ def traverse_message_tree(mapping: dict):
         queue.extend(children)
 
 
+# conversations.json, or the numbered parts a large export is split into. Not
+# shared_conversations.json, which lists links and holds no messages.
+_CONVERSATIONS_FILE = re.compile(r"(?:^|/)conversations(?:-\d+)?\.json$")
+
+
+def _conversation_files(zf) -> list:
+    return sorted(n for n in zf.namelist() if _CONVERSATIONS_FILE.search(n))
+
+
+def _export_kind(conversations):
+    """"chatgpt" or "claude_web" from the shape of the first conversation, else None."""
+    first = conversations[0] if isinstance(conversations, list) and conversations else conversations
+    if isinstance(first, dict):
+        if "mapping" in first:
+            return "chatgpt"
+        if "chat_messages" in first:
+            return "claude_web"
+    return None
+
+
+def detect_export(filepath):
+    """Which service an export (.zip or .json) came from, read from its content: both name their
+    files alike. None when it is neither, or cannot be read."""
+    try:
+        if zipfile.is_zipfile(filepath):
+            with zipfile.ZipFile(filepath) as zf:
+                names = _conversation_files(zf)
+                return _export_kind(json.loads(zf.read(names[0]))) if names else None
+        with open(filepath, "r", encoding="utf-8") as f:
+            return _export_kind(json.load(f))
+    except (OSError, ValueError):
+        return None
+
+
 def import_chatgpt(conn, filepath, existing_ids):
     """Import new conversations from a ChatGPT export file."""
     print(f"\n=== Importing ChatGPT Export ===")
     print(f"  File: {filepath}")
 
     if zipfile.is_zipfile(filepath):
+        conversations = []
         with zipfile.ZipFile(filepath, 'r') as zf:
-            candidates = [n for n in zf.namelist() if n.endswith('conversations.json')]
-            if not candidates:
-                print("Error: No conversations.json found in zip file")
-                return 0
-            with zf.open(candidates[0]) as f:
-                conversations = json.load(f)
+            names = _conversation_files(zf)
+            if not names:
+                print("Error: no conversations.json in this zip file. Nothing was imported.")
+                sys.exit(1)
+            for name in names:
+                part = json.loads(zf.read(name))
+                conversations.extend(part if isinstance(part, list) else [part])
     else:
         with open(filepath, "r", encoding="utf-8") as f:
             conversations = json.load(f)
+
+    if _export_kind(conversations) == "claude_web":
+        print("Error: this is a Claude export, not a ChatGPT one. Nothing was imported. Run:")
+        print(f"  baselayer import --source claude_web {filepath}")
+        sys.exit(1)
 
     print(f"  Total conversations in file: {len(conversations)}")
     config = load_import_config()
@@ -278,6 +320,15 @@ def import_claude_code(conn, existing_ids, session_files=None):
     config = load_import_config()
     ensure_turn_tables(conn)
     ctx = TI.build_claude_code_context(session_files, config)
+    # A record already stored as a session's own turn stays that session's, even when its file is
+    # gone (Claude Code deletes old transcripts). Without this, the copy in a fork or a resumed
+    # session became a second citable turn, and the same words gave facts twice.
+    on_disk = {Path(p).stem for p in session_files}
+    for uid, cid in conn.execute(
+            "SELECT source_record_id, conversation_id FROM turns WHERE source = 'claude_code' "
+            "AND source_record_id IS NOT NULL AND duplicate_of IS NULL"):
+        if uid in ctx.owner and cid not in on_disk:
+            ctx.owner[uid] = f"{cid}.jsonl"
 
     status_counts, detail = {}, {}
     errors = 0
@@ -521,7 +572,8 @@ def import_claude_web(conn, filepath, existing_ids):
     """
     Import conversations from a Claude.ai data export.
 
-    Claude exports a ZIP containing JSON files with conversation data.
+    Claude exports a ZIP containing JSON files with conversation data. The conversations.json
+    from inside it, or a directory it was extracted to, works too.
     The exact format may vary — this handles the known structure.
     """
     print(f"\n=== Importing Claude Web Export ===")
@@ -531,8 +583,12 @@ def import_claude_web(conn, filepath, existing_ids):
         # Maybe it's already extracted — try as a directory
         if os.path.isdir(filepath):
             return _import_claude_web_dir(conn, Path(filepath), existing_ids)
-        print(f"  ERROR: Not a valid ZIP file: {filepath}")
-        return 0
+        if detect_export(filepath) == "claude_web":
+            return _import_claude_web_dir(conn, Path(filepath).parent, existing_ids,
+                                          json_files=[Path(filepath)])
+        print(f"Error: not a Claude export (a .zip, or the conversations.json inside it): "
+              f"{filepath}. Nothing was imported.")
+        sys.exit(1)
 
     # Extract ZIP to temp location (with ZipSlip protection)
     import tempfile
@@ -549,8 +605,8 @@ def import_claude_web(conn, filepath, existing_ids):
             return _import_claude_web_dir(conn, Path(tmpdir), existing_ids)
 
 
-def _import_claude_web_dir(conn, dirpath, existing_ids):
-    """Import Claude web conversations from an extracted directory."""
+def _import_claude_web_dir(conn, dirpath, existing_ids, json_files=None):
+    """Import Claude web conversations from an extracted directory, or from `json_files`."""
     new_count = 0
     new_messages = 0
     skipped = 0
@@ -558,7 +614,8 @@ def _import_claude_web_dir(conn, dirpath, existing_ids):
     ensure_turn_tables(conn)
 
     # Look for conversation JSON files
-    json_files = list(dirpath.rglob("*.json"))
+    if json_files is None:
+        json_files = list(dirpath.rglob("*.json"))
     print(f"  Found {len(json_files)} JSON files")
 
     for json_file in json_files:
@@ -1125,8 +1182,8 @@ def main():
         if total_new > 0:
             print(f"\nNext steps:")
             print(f"  1. Extract facts:     baselayer extract")
-            print(f"  2. Run full pipeline: baselayer process")
-            print(f"  3. Author layers:     baselayer author")
+            print(f"  2. Author layers:     baselayer author")
+            print(f"  (`baselayer run <file>` does both in one command)")
 
         show_stats(conn)
 

@@ -70,12 +70,11 @@ _be.run_submit = _fake_batch_submit
 cli.cmd_estimate = _record("estimate")
 cli.cmd_extract = _fake_extract
 def _fake_author(args):
-    # The real stage leaves the three layers and the served brief behind; `run` reads
+    # The real stage leaves the three layers behind (never the optional brief); `run` reads
     # their presence to tell a finished specification from an interrupted one.
     _record("author")()
     import baselayer.config as cfg
-    for f in (cfg.ANCHORS_LAYER_FILE, cfg.CORE_LAYER_FILE, cfg.PREDICTIONS_LAYER_FILE,
-              cfg.UNIFIED_BRIEF_FILE):
+    for f in (cfg.ANCHORS_LAYER_FILE, cfg.CORE_LAYER_FILE, cfg.PREDICTIONS_LAYER_FILE):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("## Injectable Block" + chr(10) + chr(10) + "stub" + chr(10), encoding="utf-8")
 
@@ -286,3 +285,31 @@ def _write_spec(root):
     d.mkdir(parents=True, exist_ok=True)
     for name in ("anchors_v4.md", "core_v4.md", "predictions_v4.md", "brief_v5_clean.md"):
         (d / name).write_text("## Injectable Block\n\nstub\n", encoding="utf-8")
+
+
+def test_a_chat_too_short_to_extract_does_not_make_every_rerun_author(workspace):
+    """Legacy extraction leaves out a chat under 6 messages. Counted as waiting, it made each
+    unchanged rerun author again (three paid calls)."""
+    root, inputs, log, _ = workspace
+    _assert_ok(_run(["run", "first.txt", "--yes"], root, inputs, log))
+    with sqlite3.connect(str(root / "data" / "database" / "memory.db")) as conn:
+        conn.execute("INSERT INTO conversations (id, title, message_count, source) "
+                     "VALUES ('short', 'Two lines', 2, 'chatgpt')")
+    log.unlink()
+    # legacy path: other tests can leave the turn-contract switch on in this process
+    r = _run(["run", "first.txt", "--yes"], root, inputs, log, {"BASELAYER_TURN_CONTRACT": "0"})
+    _assert_ok(r)
+    assert _calls(log) == [], r.stdout
+
+
+def test_extraction_says_how_many_chats_it_leaves_out(tmp_path):
+    import baselayer.extract_facts as ef
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE conversations (id TEXT, message_count INT, source TEXT)")
+    conn.execute("CREATE TABLE extraction_log (conversation_id TEXT)")
+    conn.executemany("INSERT INTO conversations VALUES (?,?,?)", [
+        ("a", 2, "chatgpt"), ("b", 5, "claude_web"), ("c", 6, "chatgpt"), ("d", 1, "text_file"),
+        ("e", 1, "journal"), ("f", 3, "chatgpt")])
+    conn.execute("INSERT INTO extraction_log VALUES ('f')")
+    assert ef.too_short_for_extraction(conn, turn_mode=False) == 2
+    assert ef.too_short_for_extraction(conn, turn_mode=True) == 0

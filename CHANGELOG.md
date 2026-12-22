@@ -8,6 +8,12 @@ All notable changes to Base Layer are documented here.
 
 Changes on `main` after 0.5.0. `pyproject.toml` still reports 0.5.0, and there is no 0.5.0 git tag; these entries move into a numbered, dated section when the next version is cut.
 
+### Fact updates replace only a fact of the same kind
+- When the duplicate check rules a new fact an UPDATE, it no longer replaces an older fact with a different predicate. The new fact is stored beside it, both stay live, and on the turn path the run record counts it as `audn_update_cross_predicate_as_add`.
+- On the turn path an UPDATE stores the new fact's own checked wording. It used to store the duplicate-check model's rewrite, which had not passed the own-words check, beside the quotes of the original.
+- On the legacy paths the model's merged wording is stored only when a live fact is replaced, so a fact deleted in `baselayer review` is not written back.
+- Applies to new extraction only; facts already stored are unchanged.
+
 ### Turn-contract gate: subjects kept, modality strength flagged
 - The gate no longer rewrites a subject to `user` because no span names it. Any subject that is not a configured name or generic form is kept; one no span names is counted in the run record as `subject_unnamed` (count and list), which replaces `subject_reassigned` and `subject_reassigned_from`. On a policy extraction of Zitkala-Ša's essays the old rule rewrote 9 of 31 subjects, replaced actions' names with `user`, and turned a guest into the host. Facts about another subject now stay out of the person's facts (distillation reads `subject = 'user'`).
 - New strength check: a fact whose predicate asserts a modality (`obliges`, `prohibits`, `requires_consent_of` and the other policy modality predicates) stronger than its spans' own modal words carries a stretch label, `{"kind": "strength", "predicate", "stored", "span", "span_word"}`, in the new `memory_facts.stretch` column, counted as `strength_stretch`. The fact is not changed. The person vocabulary has no modality predicates, so person facts are never flagged.
@@ -24,6 +30,32 @@ Changes on `main` after 0.5.0. `pyproject.toml` still reports 0.5.0, and there i
 - A failed AUDN adjudication is counted (`response_failures` `audn_no_decision`) and marked, not silently stored as ADD; the fact is still kept. An API error that `call_anthropic` turns into no result is counted as `api_error`.
 - The tension check in `baselayer run` stays on Claude Haiku 4.5 (`detect_contradictions.CONTRADICTION_CLASSIFIER_MODEL`); it used to follow the extraction model.
 - `baselayer estimate` prices the legacy model (it estimates sequential legacy extraction, the `run` default), and the pilot the turn-contract model, both from the same table; the pilot no longer refuses a model other than Claude Haiku 4.5 when the table has its rate.
+
+### Fixes from the 2026-12-22 code review
+Install and first use:
+- Installs on Windows with Python 3.12 and 3.13: `chromadb>=0.6,<2` and `numpy>=1.26,<3` (the old pins needed a C++ compiler there). A vector store written by chromadb 0.6 opens under 1.x.
+- On Windows the first MCP `recall_memories` call returns. It used to wait until the client sent something else.
+- `import` reads the service from the export's content: a Claude export (`.zip` or its `conversations.json`) is imported as one, every `conversations*.json` in a ChatGPT zip is read, and a file nothing can be imported from exits 1.
+- The consent notice no longer says the API keeps nothing by default. `init --force` keeps the saved names and pronouns when none are given.
+
+Text that was lost, or work reported as done when it was not:
+- A chunk that stopped on `max_tokens` stays open until its re-chunked parts are recorded; a stop in between used to lose its text. Chunks already left that way are reopened by the next extraction.
+- Turns added to a session while its extraction is running (a batch, or a sequential run) are recorded pending. The run exits 1 and the next one extracts them.
+- `distill --resume-from` refuses a checkpoint written from other facts, or with another layer, model or prompt, and one that does not exist. The checkpoint is replaced whole.
+- `author-from-package` refuses to reuse a layer or shard written from another package. `BASELAYER_REAUTHOR=1` still authors everything again.
+- `author` exits 1 when a layer was not written, and never stores a reply cut off at the output limit (now 8,192 tokens, was 4,096).
+- `run` stops before authoring when conversations failed to extract; `--accept-gaps` goes on without them, and `extract --retry-errors` tries them again. An unchanged rerun stops without authoring, as documented.
+- `verify-spec` reads the static `**A1. NAME**` format. It exits 2 when it could read no claim from a layer, and 1 when a citation is missing or does not resolve.
+- `verify` counts claims that cite nothing, and never passes a missing fact as within tolerance. `verify --vector --claim` keeps the other claims' links.
+- `batch-extract --process` and `forget` exit 1 when there was nothing to process or hide. A tension check or back-check that failed is no longer counted as a clean result.
+
+Where a claim comes from:
+- On the static path each cited passage is filed under the claim it is in. `provenance --claim` and MCP `trace_claim` could show another claim's facts, or the previous version's. Author again to correct links already stored.
+- A rater run is recorded blind only when the probe answered every question and reported nothing loaded; a refusal used to pass.
+- `assemble` refuses the same tree given twice. An id cited as `[F-xxxxxxxx]` is recognised.
+- On the older extraction paths a new fact is compared with live facts only. A statement made again after its first wording had been replaced used to be dropped as a duplicate of the hidden one.
+- A fork's copied turns stay duplicates after the original transcript is deleted.
+- The served brief keeps `[CONTESTED]`. MCP `trace_claim` hides facts hidden in `review`, and `review` now removes their vectors and marks the layers stale.
 
 ### Behavior changes (commands the documentation used to work around)
 - `baselayer estimate` prices extraction from the dated rate table in `distillation/spend.py` (the configured model, its rate and the table date are printed) instead of its own table, which priced Haiku 4.5 at $0.80/$4.00 per MTok against $1/$5. It uses the same 3.5 characters per token as the billed estimates (it used 4). It no longer prints fixed "post-extraction" figures, which included a brief that `baselayer run` never composes, or the unsupported "typically within 2x". It now says what it does not cover: batch rates, turn-contract context and authoring. A model absent from the table prints no cost.

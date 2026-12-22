@@ -112,6 +112,10 @@ class Judge162External(BackcheckDriver):
         return data
 
 
+# What the judge may answer. Anything else (a failed call stores null) is not a pass.
+KNOWN_VERDICTS = ("supported", "partly", "overreaches", "unsupported")
+
+
 def driver_from_options(options: dict) -> BackcheckDriver | None:
     if options.get("backcheck_driver"):
         return options["backcheck_driver"]
@@ -139,7 +143,11 @@ def run(ctx: CheckContext) -> CheckRun:
             continue
         fails_support = row.get("fails_support")
         if fails_support is None:
-            fails_support = row.get("verdict") in ("overreaches", "unsupported")
+            if row.get("verdict") not in KNOWN_VERDICTS:
+                results.append(CheckResult(NAME, cl.qid, "flag", "the back-check has no readable "
+                                           f"verdict for this claim (got {row.get('verdict')!r})"))
+                continue
+            fails_support = row["verdict"] in ("overreaches", "unsupported")
         fails_scope = row.get("fails_scope")
         if fails_scope is None:
             fails_scope = row.get("scope") == "overgeneralises"

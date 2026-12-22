@@ -102,7 +102,7 @@ DERIVE ONLY FROM THE FACTS BELOW. Do not add what you know about people in gener
 
 
 def _id(f):
-    return f.lstrip("F-").strip("[]")
+    return _tc.bare_fact_id(f)
 
 
 def route(situations, pkg, tree, cap):

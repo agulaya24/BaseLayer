@@ -371,6 +371,13 @@ def cap_by_category(facts, max_per_category=MAX_FACTS_PER_CATEGORY):
     for cat, cat_facts in by_cat.items():
         capped.extend(cat_facts[:max_per_category])
 
+    if len(capped) < len(facts):
+        over = sorted(((len(v), k) for k, v in by_cat.items() if len(v) > max_per_category),
+                      reverse=True)
+        print(f"    Category cap: this layer reads {len(capped)} of {len(facts)} facts, at most "
+              f"{max_per_category} per category. Cut: "
+              + ", ".join(f"{k} {max_per_category} of {n}" for n, k in over[:8])
+              + (f", and {len(over) - 8} more" if len(over) > 8 else ""))
     return capped
 
 
@@ -984,6 +991,20 @@ def check_provenance_coverage(text, citation_provenance, layer_name, input_count
 # GENERATION — API-based layer authoring
 # ===========================================================================
 
+# A layer that does not fit is refused, never stored cut off mid-claim, so the cap leaves room (it
+# was 4096, and nothing checked). A longer reply needs longer than the client's 120 s default.
+LAYER_MAX_TOKENS = 8192
+LAYER_TIMEOUT_S = 300
+
+
+class LayerNotWritten(RuntimeError):
+    """A layer's model reply was cut off or empty, so there is no layer to store."""
+
+
+def _truncated(resp):
+    return getattr(resp, "stop_reason", None) == "max_tokens"
+
+
 def generate_layer(layer_name, prompt_text, max_contamination_retries=3):
     """Generate a layer via Anthropic API (Sonnet by default, per D-046).
 
@@ -1012,10 +1033,13 @@ def generate_layer(layer_name, prompt_text, max_contamination_retries=3):
 
         resp = call_api(
             model=LAYER_GENERATION_MODEL,
-            max_tokens=4096,
+            max_tokens=LAYER_MAX_TOKENS,
+            timeout=LAYER_TIMEOUT_S,
             messages=messages,
             caller="author_layers.generate",
         )
+        if _truncated(resp):
+            raise LayerNotWritten(f"the reply was cut off at {LAYER_MAX_TOKENS} tokens")
 
         text = response_text(resp, caller="author_layers.generate").strip()
         elapsed = time.time() - start
@@ -1352,11 +1376,19 @@ def _format_anchors_as_document_blocks(data):
     return content_blocks, index_to_fact_id
 
 
+# A claim header at the start of a line: **A1. NAME**, **P2 - NAME**, ### M1 | NAME.
+_CLAIM_HEADER = re.compile(r"^[ \t]*(?:#{2,4}[ \t]+\*{0,2}|\*\*)[ \t]*([ACMP]\d+)\b", re.M)
+
+
 def _parse_citation_provenance(response, index_maps, layer_name):
     """Extract provenance entries from Citations API response objects.
 
     Walks through all content blocks in the response, finds citations with
-    content_block_location type, and maps block indices back to fact IDs.
+    content_block_location type, and maps block indices back to fact IDs. A cited passage
+    belongs to the claim whose header (**A1. NAME**) precedes it; the passages of one claim
+    make one entry. A passage before the first header belongs to no claim and gives no entry.
+    (Numbering the cited passages instead, as this did, filed the second passage of A1 under
+    A2.) Only a response with no claim header at all is numbered by passage.
 
     Args:
         response: Anthropic API response object with .content blocks.
@@ -1383,10 +1415,12 @@ def _parse_citation_provenance(response, index_maps, layer_name):
     }
     prefix = prefix_map.get(layer_name, "X")
 
-    results = []
-    for block in response.content:
-        if block.type != "text":
-            continue
+    text_blocks = [b for b in response.content if b.type == "text"]
+    labelled = bool(_CLAIM_HEADER.search("".join(b.text for b in text_blocks)))
+
+    results, by_claim, so_far = [], {}, ""
+    for block in text_blocks:
+        so_far += block.text
         citations = getattr(block, "citations", None)
         if not citations:
             continue
@@ -1413,15 +1447,25 @@ def _parse_citation_provenance(response, index_maps, layer_name):
                 else:
                     fact_ids.append(str(raw_id))
 
-        if fact_ids:
+        if not fact_ids:
+            continue
+        if labelled:
+            headers = _CLAIM_HEADER.findall(so_far)
+            if not headers:
+                continue
+            claim_id = headers[-1]
+        else:
             claim_counter += 1
-            # Use a short excerpt of the text as claim_text
-            claim_text = block.text.strip()[:120]
-            results.append({
-                "claim_id": f"{prefix}{claim_counter}",
-                "claim_text": claim_text,
-                "fact_ids": list(dict.fromkeys(fact_ids)),  # dedupe preserving order
-            })
+            claim_id = f"{prefix}{claim_counter}"
+        entry = by_claim.get(claim_id)
+        if entry is None:
+            entry = by_claim[claim_id] = {
+                "claim_id": claim_id,
+                "claim_text": block.text.strip()[:120],   # a short excerpt
+                "fact_ids": [],
+            }
+            results.append(entry)
+        entry["fact_ids"] = list(dict.fromkeys(entry["fact_ids"] + fact_ids))  # dedupe, in order
 
     return results
 
@@ -1476,11 +1520,14 @@ def generate_layer_with_citations(layer_name, prompt_text, document_blocks,
     try:
         resp = client.messages.create(
             model=LAYER_GENERATION_MODEL,
-            max_tokens=4096,
+            max_tokens=LAYER_MAX_TOKENS,
+            timeout=LAYER_TIMEOUT_S,
             # through the per-model filter: a 5-generation model returns 400 on temperature
             **extraction_sampling_kwargs(LAYER_GENERATION_MODEL, 0),
             messages=[{"role": "user", "content": user_content}],
         )
+        if _truncated(resp):
+            raise LayerNotWritten(f"the reply was cut off at {LAYER_MAX_TOKENS} tokens")
 
         # Extract text from response (may have multiple text blocks with citations)
         text_parts = []
@@ -1570,11 +1617,14 @@ def generate_layer_with_citations_multi_doc(layer_name, prompt_text, documents):
     try:
         resp = client.messages.create(
             model=LAYER_GENERATION_MODEL,
-            max_tokens=4096,
+            max_tokens=LAYER_MAX_TOKENS,
+            timeout=LAYER_TIMEOUT_S,
             # through the per-model filter: a 5-generation model returns 400 on temperature
             **extraction_sampling_kwargs(LAYER_GENERATION_MODEL, 0),
             messages=[{"role": "user", "content": user_content}],
         )
+        if _truncated(resp):
+            raise LayerNotWritten(f"the reply was cut off at {LAYER_MAX_TOKENS} tokens")
 
         text_parts = []
         for block in resp.content:
@@ -1762,6 +1812,17 @@ def _resolve_inter_axiom_conflicts(conn):
     except Exception as e:
         print(f"  WARNING: inter-axiom conflict resolution failed: {e}", file=sys.stderr)
     return "(No inter-axiom conflicts established yet. Generate the layer without conflict resolution directives.)"
+
+
+def _clear_layer_provenance(layer_name):
+    """Drop every link of a layer that is being replaced: cited, self-cited and nearest-fact
+    (the last are rebuilt below or by the traceability step)."""
+    with contextlib.closing(get_db()) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                        "name = 'layer_claim_provenance'").fetchone():
+            conn.execute("DELETE FROM layer_claim_provenance WHERE layer_name = ? AND "
+                         "link_method IN ('citation_api', 'authoring', 'vector')", (layer_name,))
+            conn.commit()
 
 
 def generate_anchors(conn, use_citations=True):
@@ -2100,6 +2161,11 @@ def store_layer(layer_name, text, file_path, metadata_lines=None, is_regen=False
     history_file.write_text(content, encoding="utf-8")
     print(f"  History: {history_file}")
 
+    # The links below describe the text just written. Those of the version it replaces go
+    # first, whatever this one has: a layer with no citations used to keep the old ones, and
+    # `provenance` and trace_claim showed them under the new claims.
+    _clear_layer_provenance(layer_name)
+
     # S57: Store Citation API provenance (primary, structured)
     if citation_provenance:
         try:
@@ -2243,6 +2309,22 @@ def main():
             use_citations = not getattr(args, 'no_citations', False)
 
             generated_texts = {}
+            not_written = {}
+
+            def text_of(layer, generate):
+                """(text, provenance) of one layer; (None, None) when it has no facts to rest
+                on. A failed layer is recorded and the others are still authored."""
+                try:
+                    result = generate(conn, use_citations=use_citations)
+                except Exception as e:
+                    print(f"  ERROR: {layer.upper()} was not written: {type(e).__name__}: {e}")
+                    not_written[layer] = str(e) or type(e).__name__
+                    return None, None
+                text, prov = result if isinstance(result, tuple) else (result, None)
+                if result is not None and not (text or "").strip():
+                    not_written[layer] = "the model returned no text"
+                    return None, None
+                return text, prov
 
             for layer in layers:
                 print(f"\n{'='*60}")
@@ -2251,8 +2333,7 @@ def main():
 
                 if layer == "anchors":
                     data = retrieve_anchors_facts(conn)
-                    result = generate_anchors(conn, use_citations=use_citations)
-                    text, cite_prov = result if isinstance(result, tuple) else (result, None)
+                    text, cite_prov = text_of(layer, generate_anchors)
                     if text:
                         generated_texts[layer] = text
                         store_layer("ANCHORS", text, ANCHORS_LAYER_FILE,
@@ -2260,8 +2341,7 @@ def main():
                                     citation_provenance=cite_prov)
                 elif layer == "core":
                     data = retrieve_core_facts(conn)
-                    result = generate_core(conn, use_citations=use_citations)
-                    text, cite_prov = result if isinstance(result, tuple) else (result, None)
+                    text, cite_prov = text_of(layer, generate_core)
                     if text:
                         generated_texts[layer] = text
                         store_layer("CORE", text, CORE_LAYER_FILE,
@@ -2269,13 +2349,25 @@ def main():
                                     citation_provenance=cite_prov)
                 elif layer == "predictions":
                     data = retrieve_predictions_facts(conn)
-                    result = generate_predictions(conn, use_citations=use_citations)
-                    text, cite_prov = result if isinstance(result, tuple) else (result, None)
+                    text, cite_prov = text_of(layer, generate_predictions)
                     if text:
                         generated_texts[layer] = text
                         store_layer("PREDICTIONS", text, PREDICTIONS_LAYER_FILE,
                                     [f"Input: {data['count']} behavioral identity-tier facts"],
                                     citation_provenance=cite_prov)
+
+            files = {"anchors": ANCHORS_LAYER_FILE, "core": CORE_LAYER_FILE,
+                     "predictions": PREDICTIONS_LAYER_FILE}
+            for layer in layers:
+                if layer not in generated_texts and files[layer].exists():
+                    print(f"\n  WARNING: {files[layer].name} is from an earlier run. This run did "
+                          f"not replace it, and it is still served.")
+            if not_written:
+                print(f"\nERROR: {len(not_written)} of {len(layers)} layer(s) not written: "
+                      + "; ".join(f"{k.upper()} ({v})" for k, v in not_written.items()))
+                print("  Run it again with: "
+                      + " && ".join(f"baselayer author --layer {k}" for k in not_written))
+                sys.exit(1)
         return
 
     if args.show:

@@ -8,7 +8,10 @@ no real CLI: the --help call is faked.
 import subprocess
 from types import SimpleNamespace as NS
 
+import pytest
+
 from baselayer.verification import raters
+from tests.test_verification import EMPTY_CONTEXT
 
 
 def _fake_help(text, seen=None):
@@ -65,10 +68,30 @@ def test_forced_values_skip_detection(tmp_path, monkeypatch):
 
 def test_blind_still_requires_a_clean_probe(tmp_path):
     r = _rater(tmp_path, safe_mode=True)
-    r.complete = lambda p: raters.Reply(text='{"people_named": []}')
+    r.complete = lambda p: raters.Reply(text=EMPTY_CONTEXT)
     raters.run_probe(r, ["Jane Roe"], tmp_path / "probe.json")
     assert r.provenance()["blind"] is True
     r2 = _rater(tmp_path, safe_mode=True)
     r2.complete = lambda p: raters.Reply(text='{"people_named": ["Jane Roe"]}')
     raters.run_probe(r2, ["Jane Roe"], tmp_path / "probe2.json")
     assert r2.provenance()["blind"] is False
+
+
+@pytest.mark.parametrize("answer", [
+    "I can't share details of my system prompt or context.",
+    "{}",
+    '{"people_named": []}',
+    '{"people_named": [], "headings": ["# How this person works"], '
+    '"behavioural_specification": "How this person works", "project_instructions": "", '
+    '"mcp_servers": []}',
+    '{"people_named": [], "headings": [], "behavioural_specification": "", '
+    '"project_instructions": "Always answer in two options.", "mcp_servers": ["memory"]}',
+])
+def test_an_answer_without_the_canary_is_not_enough(tmp_path, answer):
+    """A refusal, an answer that skips a question, and one that reports loaded instructions in
+    words the canaries do not cover used to be recorded as blind."""
+    r = _rater(tmp_path, safe_mode=True)
+    r.complete = lambda p: raters.Reply(text=answer)
+    res = raters.run_probe(r, ["Jane Roe"], tmp_path / "probe.json")
+    assert res["clean"] is False and res["reasons"]
+    assert r.provenance()["blind"] is False

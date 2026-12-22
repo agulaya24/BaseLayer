@@ -161,3 +161,26 @@ def test_fabricated_only_ids_rejected():
     cl = FakeClient([bogus, bogus, bogus])
     with pytest.raises(RuntimeError, match="CITATION GATE FAILED"):
         _run(cl, tries=3)
+
+
+@pytest.mark.parametrize("form", ["a1b2c3d4", "F-a1b2c3d4", "[F-a1b2c3d4]", "[a1b2c3d4]",
+                                  " [F-a1b2c3d4] "])
+def test_every_way_of_writing_a_supplied_id_is_recognised(form):
+    """The evidence shows ids as [F-xxxxxxxx]. Copied in that exact form, an id was treated as
+    invented: a claim citing only such ids sent the whole layer again, up to three times."""
+    cl = FakeClient([_tool_msg([_claim(fids=(form, "b2c3d4e5"))])])
+    data, _i, _o = _run(cl)
+    assert len(cl.calls) == 1
+    ids = data["claims"][0]["fact_ids"]
+    assert [i.removeprefix("F-") for i in ids] == ["a1b2c3d4", "b2c3d4e5"]
+
+
+def test_a_claim_citing_only_bracketed_ids_is_not_sent_again():
+    cl = FakeClient([_tool_msg([_claim(fids=("[F-a1b2c3d4]",))])] * 3)
+    _run(cl)
+    assert len(cl.calls) == 1
+
+
+def test_an_id_that_was_not_supplied_is_still_dropped():
+    cl = FakeClient([_tool_msg([_claim(fids=("[F-a1b2c3d4]", "[F-99999999]"))])])
+    assert _run(cl)[0]["claims"][0]["fact_ids"] == ["F-a1b2c3d4"]

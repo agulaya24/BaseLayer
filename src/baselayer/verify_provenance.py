@@ -394,7 +394,9 @@ def vector_audit(layer_name: str, top_n: int | None = None,
         try:
             with contextlib.closing(get_db()) as conn:
                 _store_vector_provenance(
-                    conn, layer_name, vector_provenance_entries
+                    conn, layer_name, vector_provenance_entries,
+                    claim_ids=({e["claim_id"] for e in provenance_entries}
+                               if claim_id_filter else None),
                 )
         except Exception as e:
             print(f"  WARNING: Vector provenance storage failed: {e}", file=sys.stderr)
@@ -402,10 +404,11 @@ def vector_audit(layer_name: str, top_n: int | None = None,
     return results
 
 
-def _store_vector_provenance(conn, layer_name, entries):
+def _store_vector_provenance(conn, layer_name, entries, claim_ids=None):
     """Store vector-based provenance entries.
 
-    Clears previous vector entries for this layer, then inserts new ones.
+    Clears previous vector entries for this layer, then inserts new ones. `claim_ids`: an audit
+    of those claims only, so only their entries are cleared; the rest of the layer keeps its own.
 
     NOTE (S5): The canonical schema for layer_claim_provenance lives in
     init_database.py. This CREATE TABLE IF NOT EXISTS is a safety net for
@@ -430,9 +433,10 @@ def _store_vector_provenance(conn, layer_name, entries):
     """)
 
     # Clear previous VECTOR entries for this layer (keep authoring entries)
+    only = f" AND claim_id IN ({','.join('?' * len(claim_ids))})" if claim_ids else ""
     conn.execute(
-        "DELETE FROM layer_claim_provenance WHERE layer_name = ? AND link_method = 'vector'",
-        (layer_name,)
+        "DELETE FROM layer_claim_provenance WHERE layer_name = ? AND link_method = 'vector'"
+        + only, (layer_name, *(claim_ids or ()))
     )
 
     now = time.time()
@@ -831,21 +835,30 @@ def run_verification(layer_name: str, claim_id_filter: str | None = None) -> dic
         layers = [layer_name.upper()]
 
     all_questions = []
+    in_layers = set()       # every claim, cited or not: a claim with no citation gets no check
     for lname in layers:
         qs = generate_verification_questions(lname)
         all_questions.extend(qs)
+        in_layers |= {(lname, q["claim_id"]) for q in qs}
+        in_layers |= {(lname, c["claim_id"])
+                      for c in parse_claims_from_layer(lname, _get_layer_text(lname) or "")}
 
     if claim_id_filter:
         all_questions = [
             q for q in all_questions
             if q["claim_id"].upper() == claim_id_filter.upper()
         ]
+        in_layers = {k for k in in_layers if k[1].upper() == claim_id_filter.upper()}
 
+    claims = {"claims_total": len(in_layers),
+              "claims_cited": len({(q["layer_name"], q["claim_id"]) for q in all_questions})}
     if not all_questions:
-        return {"total": 0, "passed": 0, "failed": 0, "warned": 0, "by_type": {}, "results": []}
+        return {"total": 0, "passed": 0, "failed": 0, "warned": 0, "by_type": {}, "results": [],
+                **claims}
 
     results = []
-    summary = {"total": 0, "passed": 0, "failed": 0, "warned": 0, "by_type": {}, "results": []}
+    summary = {"total": 0, "passed": 0, "failed": 0, "warned": 0, "by_type": {}, "results": [],
+               **claims}
 
     with contextlib.closing(get_db()) as conn:
         _ensure_claim_verification_table(conn)
@@ -1740,6 +1753,10 @@ def format_claim_results(claim_summary: dict) -> str:
 
     warn_str = f", {warned} warned" if warned else ""
     lines.append(f"\n  Claim Verification: {passed}/{total} passed ({failed} failed{warn_str})")
+    uncited = claim_summary.get("claims_total", 0) - claim_summary.get("claims_cited", 0)
+    if uncited > 0:
+        lines.append(f"  {claim_summary['claims_cited']} of {claim_summary['claims_total']} claims cite "
+                     f"facts. The other {uncited} cite none, so nothing below is about them.")
     lines.append(f"  {'─' * 50}")
 
     for vtype, counts in sorted(claim_summary["by_type"].items()):
@@ -1793,8 +1810,16 @@ def format_claim_results(claim_summary: dict) -> str:
 
     # Overall verdict
     lines.append(f"\n  {'─' * 50}")
-    if total == 0:
+    missing = [r for r in failures if r["verification_type"] == "existence"]
+    if total == 0 and uncited > 0:
+        lines.append(f"  VERDICT: NOT VERIFIED — none of the {uncited} claims cites a fact.")
+    elif total == 0:
         lines.append("  VERDICT: NO DATA — Run `baselayer author --generate all` to generate layers with provenance citations.")
+    elif missing:
+        # never inside the tolerance below: the claim rests on a fact that is not there
+        lines.append(f"  VERDICT: ATTENTION — {len(missing)} cited fact(s) are missing or no longer active.")
+    elif failed == 0 and warned == 0 and uncited > 0:
+        lines.append(f"  VERDICT: PASS for the claims that cite facts; {uncited} not checked.")
     elif failed == 0 and warned == 0:
         lines.append("  VERDICT: PASS — All checks passed.")
     elif failed == 0 and warned > 0:

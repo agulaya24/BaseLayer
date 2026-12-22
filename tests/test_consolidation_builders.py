@@ -528,7 +528,8 @@ def test_cli_backend_isolation_flags_and_probe_gate(tmp_path, monkeypatch):
     assert sent[0]["cwd"] == b.cwd and "--safe-mode" in sent[0]["cmd"]
     with pytest.raises(RuntimeError):
         b.prepare([{"prompt_chars": 1, "max_tokens": 1}])
-    answer[0] = '{"people_named": []}'
+    answer[0] = json.dumps({"people_named": [], "headings": [], "behavioural_specification": "",
+                            "project_instructions": "", "mcp_servers": []})
     # nothing configured and nothing passed: no canary is checked, and a probe with none is never clean
     empty = tmp_path / "no_canary.json"
     empty.write_text(json.dumps({"canary_strings": []}), encoding="utf-8")

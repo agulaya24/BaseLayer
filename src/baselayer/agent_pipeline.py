@@ -822,7 +822,9 @@ def store_unified_brief(run_dir, brief_text):
 
     # Save clean version (citations stripped, for serving/injection)
     import re as _re
-    _cite_re = _re.compile(r'\s*\[(?:[APCM]\d+(?:[-\u2013][A-Z]?\d+)?(?:\s*,\s*[APCM]\d+(?:[-\u2013][A-Z]?\d+)?)*|CONTESTED|THIN IN[^]]*)\]')
+    # Citations only. [CONTESTED] and [THIN ...] stay: they tell the reader that the evidence
+    # disagrees or is slight, and without them such a claim is served as settled.
+    _cite_re = _re.compile(r'\s*\[[APCM]\d+(?:[-\u2013][A-Z]?\d+)?(?:\s*,\s*[APCM]\d+(?:[-\u2013][A-Z]?\d+)?)*\]')
     _prov_re = _re.compile(r'^\*\*PROVENANCE\*\*:.*$\n?', _re.MULTILINE)
     clean = _prov_re.sub('', content)
     clean = _cite_re.sub('', clean)

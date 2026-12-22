@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -26,3 +26,18 @@ jobs:
 
       - name: Run tests
         run: pytest tests/ -x --tb=short
+
+  # The README's install line on Windows: fails when a dependency has no prebuilt wheel, which a
+  # Linux job cannot see.
+  install-windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install --only-binary chroma-hnswlib,numpy,chromadb .
+      - run: baselayer --help

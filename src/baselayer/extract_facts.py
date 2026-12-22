@@ -2689,9 +2689,10 @@ def store_turn_facts(conn, conv_id: str, facts: list[dict], fact_collection, emb
             continue
         supersedes = None
         if action == "UPDATE":
-            text = decision.get("updated_fact") or text
-            if similar:
-                supersedes = max(similar, key=lambda x: x["similarity"]).get("fact_id")
+            # The stored text stays the gated candidate's. The model's `updated_fact` is
+            # never stored here: it was not checked by the own-words gate and would sit
+            # beside the candidate's spans, predicate and object (review H1, 2026-11-10).
+            supersedes = audn_update_target(conn, similar, f.get("predicate"), record)
         fid = store_fact(conn, text, f["category"], f["confidence"], conv_id, action, supersedes,
                          subject=f.get("subject", "user"), intent=f.get("intent", "does"),
                          temporal=f.get("temporal", "unknown"),
@@ -2981,9 +2982,11 @@ def _conversation_grown(conn, conv_id: str) -> bool:
 
 
 def plan_ledger_work(conn, conv_id: str, conv_title: str, turns, source: str, *,
-                     project_session: bool, fresh: bool = False) -> LedgerPlan:
+                     project_session: bool, fresh: bool = False,
+                     grown: bool = False) -> LedgerPlan:
     """Plan one conversation against its ledger rows. Read-only. `fresh` ignores the ledger
-    (a full batch submit, whose --process resets it)."""
+    (a full batch submit, whose --process resets it). `grown` says the turns are known to have
+    grown, for a caller whose own log write already hides that from _conversation_grown."""
     base = turn_extraction_plan(turns, source)
     lp = LedgerPlan(base)
     rows = [] if fresh else _cl.load_rows(conn, conv_id)
@@ -3003,7 +3006,7 @@ def plan_ledger_work(conn, conv_id: str, conv_title: str, turns, source: str, *,
             children.setdefault(r["parent_id"], []).append(r)
     logged = log is not None and log[0] is not None and log[0] >= 0
     lp.logged = logged
-    lp.grown = logged and not fresh and _conversation_grown(conn, conv_id)
+    lp.grown = logged and not fresh and (grown or _conversation_grown(conn, conv_id))
     reachable = set()
 
     def reach(row):
@@ -3158,24 +3161,36 @@ class ChunkRunner:
         settle each part as its own row (a part that truncates again fails). The parts inherit
         the attempt count, so a truncation cannot be retried smaller forever. The parts are
         called now, synchronously, so they record this process's model; `model` is the one
-        the truncated call used (a batch's submitted model)."""
-        _cl.upsert(self.conn, self.conv_id, w.key, status="split", attempts=attempts,
-                   facts_stored=0, last_error="max_tokens: re-chunked at half its budget",
-                   model=model or self.model, **self._row_fields(w))
-        if extra:
-            extra(0)
-        self.conn.commit()
+        the truncated call used (a batch's submitted model).
+
+        The split row, its parts (as pending) and the consumed mark are written together, and
+        only after the part calls return. A stop during the calls (spend ceiling, Ctrl-C, a
+        kill) therefore leaves the chunk open, and a stop while the parts are being stored
+        leaves the unsettled parts pending: the next run finds the work either way. A `split`
+        row with no parts would be read as settled by every reader, and its text lost."""
         parts = rechunk_after_max_tokens(
             self.title, self.turns, self.source, failed_index=label, body_ids=w.body_ids,
             citable_ids=w.citable_ids, plan=w.plan, project_session=self.project,
             record=self.record, path=self.path)
+        if not parts:                        # nothing to hand on to: the chunk itself failed
+            return self.fail(w, attempts, "max_tokens: re-chunking built no part",
+                             extra=extra, model=model)
+        work = [ChunkWork(self.conv_id, r.chunk, dict(w.plan, input_char_budget=r.budget),
+                          (ledger_chunk_key(r.chunk), r.budget, r.upto), parent_id=w.block_id,
+                          input_hash=chunk_input_hash(self.title, r.chunk, w.plan,
+                                                      self.project),
+                          attempts=attempts - 1) for r in parts]
+        _cl.upsert(self.conn, self.conv_id, w.key, status="split", attempts=attempts,
+                   facts_stored=0, last_error="max_tokens: re-chunked at half its budget",
+                   model=model or self.model, **self._row_fields(w))
+        for cw in work:
+            _cl.upsert(self.conn, self.conv_id, cw.key, status="pending", attempts=attempts - 1,
+                       facts_stored=0, **self._row_fields(cw))
+        if extra:
+            extra(0)
+        self.conn.commit()
         ok = True
-        for r in parts:
-            cw = ChunkWork(self.conv_id, r.chunk, dict(w.plan, input_char_budget=r.budget),
-                           (ledger_chunk_key(r.chunk), r.budget, r.upto), parent_id=w.block_id,
-                           input_hash=chunk_input_hash(self.title, r.chunk, w.plan,
-                                                       self.project),
-                           attempts=attempts - 1)
+        for r, cw in zip(parts, work):
             if r.failed:
                 ok = False
                 # the part's lineage count is the truncated parent's; an access failure of the
@@ -3249,17 +3264,37 @@ class ChunkRunner:
         self.validated += len(facts)
         rec.c["facts_stored"] += n
 
-    def finish(self):
+    def _plan_turns_added_since(self, planned_turns: int) -> None:
+        """The conversation was re-imported with more turns while its chunks were running (a
+        batch can be in flight for hours). Marking it extracted now would lose them: the mark
+        is cleared and its log row is newer than the import, so nothing would select it again.
+        Plan it against the current turns instead: what is not extracted is recorded pending."""
+        turns = _tc.load_turns(self.conn, self.conv_id)
+        if len(turns) <= planned_turns:
+            return
+        lp = plan_ledger_work(self.conn, self.conv_id, self.title, turns, self.source,
+                              project_session=self.project, grown=True)
+        apply_ledger_plan(self.conn, self.conv_id, lp, self.path)
+        _cl.refresh_log(self.conn, self.conv_id)
+        if self.record is not None:
+            self.record.c["conversations_grown_in_flight"] += 1
+        print(f"  {self.conv_id}: gained {len(turns) - planned_turns} turn(s) while its chunks "
+              f"were running; {len(lp.work)} chunk(s) recorded pending for the next extraction.")
+
+    def finish(self, planned_turns=None):
         """After the conversation's chunks: its logged count (0 when nothing was citable), the
         importer's mark and the density row. A conversation with any quarantined chunk is
         marked PARTIAL (conversation flag `extraction_partial`), not extracted: its
-        needs_extraction mark stays set. Only a conversation with none is marked extracted."""
+        needs_extraction mark stays set. Only a conversation with none is marked extracted.
+        `planned_turns` is how many turns the chunks were built from (a batch's `n_turns`);
+        by default, the turns this runner holds."""
         if _cl.has_rows(self.conn, self.conv_id):
             _cl.refresh_log(self.conn, self.conv_id)
         else:
             self.conn.execute("INSERT OR REPLACE INTO extraction_log "
                               "(conversation_id, facts_extracted, processed_at) VALUES (?, 0, ?)",
                               (self.conv_id, time.time()))
+        self._plan_turns_added_since(len(self.turns) if planned_turns is None else planned_turns)
         if _cl.mark_extraction_state(self.conn, self.conv_id) and self.record is not None:
             self.record.c["conversations_partial"] += 1
         self.conn.commit()
@@ -3636,6 +3671,46 @@ def _supersede(conn, target_id: str, new_id: str, now: float, record=None):
     return None
 
 
+def _norm_predicate(p) -> str:
+    return str(p or "").strip().lower()
+
+
+def audn_update_target(conn, similar: list, candidate_predicate, record=None):
+    """The fact an AUDN UPDATE may supersede, or None to store the candidate as an ADD.
+
+    The target is the nearest hit (as before). Standing rule: AUDN must not supersede
+    across a predicate change. The predicate compared is that of the fact the
+    supersession would actually mark: the live head of the target's chain, which
+    _supersede reroutes to when the hit itself is already superseded. Both predicates
+    absent is not a change (pre-D-056 facts; both extraction schemas now require one);
+    one absent and one present is. A refused UPDATE is counted, so the run record does
+    not show it as a plain ADD. A target with no row, or a chain ending in a marker, is
+    passed through for _supersede to count, as before."""
+    if not similar:
+        return None
+    target = max(similar, key=lambda x: x["similarity"]).get("fact_id")
+    if not target:
+        return None
+    head, _end = live_head(conn, target)
+    row = conn.execute("SELECT predicate FROM memory_facts WHERE id = ?",
+                       (head or target,)).fetchone()
+    if row is not None and _norm_predicate(row[0]) != _norm_predicate(candidate_predicate):
+        if record is not None:
+            record.c["audn_update_cross_predicate_as_add"] += 1
+        return None
+    return target
+
+
+def audn_update_text(conn, target, decision: dict, candidate_text: str) -> str:
+    """The text a legacy-path UPDATE stores. The model's merge replaces the old fact, so it
+    is used only when a live fact will be superseded. With no target, or a target whose
+    chain ends in a marker (the user deleted it in `review`), the candidate's own text is
+    stored, or the merge would write the old fact's content back as a live fact."""
+    if target and live_head(conn, target)[0]:
+        return decision.get("updated_fact") or candidate_text
+    return candidate_text
+
+
 def tier_facts_by_predicate(conn) -> tuple[int, int]:
     """Rule-based knowledge_tier assignment from predicate.
 
@@ -3818,6 +3893,20 @@ def _filter_sources(source_filter) -> tuple:
         # the family name itself ("claude_code"), not one named member
         return tuple(CLAUDE_CODE_SOURCES)
     return (source_filter,)
+
+
+def too_short_for_extraction(conn, turn_mode: bool = None) -> int:
+    """How many conversations not yet extracted the legacy path leaves out for having fewer than
+    MIN_MESSAGES_FOR_EXTRACTION messages. The turn-contract path has no such floor."""
+    if turn_mode is None:
+        turn_mode = _turn_contract_enabled()
+    if turn_mode:
+        return 0
+    return conn.execute(
+        "SELECT COUNT(*) FROM conversations WHERE COALESCE(message_count, 0) < ? "
+        "AND COALESCE(source, '') NOT IN ('text_file', 'journal') "
+        "AND id NOT IN (SELECT conversation_id FROM extraction_log)",
+        (MIN_MESSAGES_FOR_EXTRACTION,)).fetchone()[0]
 
 
 def get_conversations_to_process(conn, limit: int = None, conv_id: str = None,
@@ -4020,7 +4109,7 @@ def process_conversation(conv: dict, conn, fact_collection, embed_model,
             continue
 
         # Find similar existing facts (pass embed_model to avoid reloads)
-        similar = find_similar_facts(fact_text, fact_collection, embed_model)
+        similar = find_similar_facts(fact_text, fact_collection, embed_model, conn=conn)
 
         # Make AUDN decision
         decision = make_audn_decision(fact_text, similar)
@@ -4040,12 +4129,10 @@ def process_conversation(conv: dict, conn, fact_collection, embed_model,
             stats["ADD"] += 1
 
         elif action == "UPDATE":
-            updated_text = decision.get("updated_fact", fact_text)
-            # Find the existing fact to supersede
-            supersedes_id = None
-            if similar:
-                best_match = max(similar, key=lambda x: x["similarity"])
-                supersedes_id = best_match.get("fact_id")
+            # Find the existing fact to supersede; none across a predicate change
+            # (review H1).
+            supersedes_id = audn_update_target(conn, similar, predicate)
+            updated_text = audn_update_text(conn, supersedes_id, decision, fact_text)
 
             fact_id = store_fact(conn, updated_text, category, confidence,
                                conv_id, "UPDATE", supersedes_id,
@@ -4068,7 +4155,7 @@ def process_conversation(conv: dict, conn, fact_collection, embed_model,
                 if supersedes_id:
                     conn.execute("""
                         UPDATE memory_facts SET superseded_by = 'CONTRADICTED', updated_at = ?
-                        WHERE id = ?
+                        WHERE id = ? AND superseded_by IS NULL
                     """, (time.time(), supersedes_id))
             stats["DELETE"] += 1
 
@@ -4274,6 +4361,12 @@ def _run_extraction(limit: int = None, conv_id: str = None,
                                                       retry_errors=retry_errors,
                                                       conv_ids=conv_ids)
         total = len(conversations)
+        if not document_mode and conv_id is None and conv_ids is None:
+            n_short = too_short_for_extraction(conn, turn_mode)
+            if n_short:
+                print(f"\nSkipping {n_short} conversation(s) with fewer than "
+                      f"{MIN_MESSAGES_FOR_EXTRACTION} messages: nothing is extracted from them "
+                      f"(text files and journals have no minimum; neither has --turn-contract).")
         if turn_mode and conv_ids:
             # Named but already extracted (every chunk settled): not re-extracted, flagged.
             done = ({r[0] for r in conn.execute("SELECT conversation_id FROM extraction_log")}

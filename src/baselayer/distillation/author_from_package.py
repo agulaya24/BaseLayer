@@ -387,7 +387,7 @@ def call_structured(cl, model, prompt, schema, supplied, maxtok=16000, tries=3,
         naked = [c.get("id") or c.get("heading", "?") for c in claims
                  if not (c.get("fact_ids") or [])]
         bogus = sorted({f for c in claims for f in (c.get("fact_ids") or [])
-                        if f.lstrip("F-").strip("[]") not in supplied})
+                        if _tc.bare_fact_id(f) not in supplied})
         # 🚨 THE GATE WAS ALL-OR-NOTHING AND THAT IS THE WRONG SHAPE. A single malformed id
         # (e.g. `fe1bfda`, seven hex chars instead of eight) killed an otherwise sound layer
         # carrying 475 valid citations, three times, then failed the run. A layer with hundreds
@@ -397,14 +397,15 @@ def call_structured(cl, model, prompt, schema, supplied, maxtok=16000, tries=3,
         # must not hide the measurement. Only a layer with NO valid citations still fails.
         dropped = 0
         for c in claims:
-            keep = [f for f in (c.get("fact_ids") or [])
-                    if f.lstrip("F-").strip("[]") in supplied]
+            # stored without the brackets, which every reader of the layer JSON would trip on
+            keep = [str(f).strip().strip("[]").strip() for f in (c.get("fact_ids") or [])
+                    if _tc.bare_fact_id(f) in supplied]
             dropped += len(c.get("fact_ids") or []) - len(keep)
             c["fact_ids"] = keep
         still_naked = [c.get("id") or c.get("heading", "?") for c in claims
                        if not (c.get("fact_ids") or [])]
         if claims and not still_naked:
-            cited = {f.lstrip("F-").strip("[]") for c in claims for f in c["fact_ids"]}
+            cited = {_tc.bare_fact_id(f) for c in claims for f in c["fact_ids"]}
             print("    citations: %d claims, ALL cited, %d distinct ids, %d unrecognised dropped"
                   % (len(claims), len(cited), dropped), flush=True)
             if quote_gate is not None:
@@ -424,7 +425,7 @@ def call_structured(cl, model, prompt, schema, supplied, maxtok=16000, tries=3,
             problem = ("these ids appear in no evidence you were given: %s. Cite only ids that "
                        "are present in the evidence above." % ", ".join(bogus[:10]))
         else:
-            cited = {f.lstrip("F-").strip("[]") for c in claims for f in c["fact_ids"]}
+            cited = {_tc.bare_fact_id(f) for c in claims for f in c["fact_ids"]}
             print("    citations: %d claims, ALL cited, %d distinct ids, 0 fabricated"
                   % (len(claims), len(cited)), flush=True)
             return data, usage["input_tokens"], usage["output_tokens"]
@@ -511,7 +512,7 @@ def render_claims(d):
     """
     L = ["# %s" % (d.get("layer") or "").upper(), "", d.get("preamble") or "", ""]
     for c in d.get("claims") or []:
-        fids = [f.lstrip("F-").strip("[]") for f in c.get("fact_ids") or []]
+        fids = [_tc.bare_fact_id(f) for f in c.get("fact_ids") or []]
         ids = " ".join("[F-%s]" % f for f in fids)
         L.append("## %s %s%s" % (c["id"], c["name"], "  (CONTESTED)" if c.get("contested") else ""))
         L.append("")
@@ -591,7 +592,7 @@ BRIEF_SCHEMA = {
 def render_brief(d):
     L = ["# %s" % (d.get("title") or "Behavioral specification"), ""]
     for sec in d.get("sections") or []:
-        ids = " ".join("[F-%s]" % f.lstrip("F-").strip("[]") for f in sec.get("fact_ids") or [])
+        ids = " ".join("[F-%s]" % _tc.bare_fact_id(f) for f in sec.get("fact_ids") or [])
         # 🚨 EACH PIECE OF EVIDENCE ATTACHES TO THE SPECIFIC STATEMENT IT SUPPORTS, not to the
         # bottom of the section: a trailing list is a bibliography, not a citation. Ids now sit
         # inline in the body; the trailing line is the union, kept only so the audit has a
@@ -738,6 +739,68 @@ def combine_shards(lay, parts):
             "shards": [dict(meta, claims=len(d.get("claims") or [])) for meta, d in parts]}
 
 
+def _shard_path(outdir, pk):
+    sh = pk["shard"]
+    return os.path.join(outdir, "%s.shard%02dof%02d.json" % (pk["layer"], sh["index"], sh["of"]))
+
+
+def _shard_stamp(pk, model, effort, quote_rule):
+    """What a shard's claims were written from and by: kept beside the shard, because the layer's
+    stamp is written later, by whichever run finds every shard done."""
+    return {"input_hash": _tc.json_input_hash(pk), "model": model, "effort": effort,
+            "prompt_hash": _tc.prompt_hash(chr(10).join(layer_prompt_parts(pk, quote_rule)[:-1]))}
+
+
+def _write_json(path, data):
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def _read_stamp(path):
+    try:
+        return json.load(open(path[:-len(".json")] + ".stamp.json", encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def refuse_stale_outputs(groups, outdir, model, effort, quote_rule):
+    """A layer or shard already in --outdir is reused, so an interrupted run does not pay twice.
+    It must have been written from THIS package: after a re-distill, the old claims would cite
+    facts the new package does not hold, and shards would be stamped with the new package's
+    hash. Refused before any call. A layer with no stamp file is still reused with a warning
+    (nothing records what it was written from, and nothing claims to)."""
+    if os.environ.get("BASELAYER_REAUTHOR"):
+        return
+    stale = []
+    for lay, parts in groups:
+        js = os.path.join(outdir, "%s.json" % lay)
+        if os.path.exists(js) and os.path.exists(os.path.join(outdir, "%s.md" % lay)):
+            st = _read_stamp(js)
+            now = (_tc.json_input_hash([_tc.json_input_hash(pk) for pk in parts])
+                   if len(parts) > 1 else _tc.json_input_hash(parts[0]))
+            if st is not None and st.get("input_hash") != now:
+                stale.append("%s (written from another package)" % os.path.basename(js))
+            continue
+        for pk in parts if len(parts) > 1 else []:
+            sp = _shard_path(outdir, pk)
+            if not os.path.exists(sp):
+                continue
+            st, now = _read_stamp(sp), _shard_stamp(pk, model, effort, quote_rule)
+            if st is None:
+                stale.append("%s (no stamp: what it was written from is not recorded)"
+                             % os.path.basename(sp))
+            else:
+                diff = [k for k in now if st.get(k) != now[k]]
+                if diff:
+                    stale.append("%s (different %s)" % (os.path.basename(sp), ", ".join(diff)))
+    if stale:
+        raise SystemExit(
+            "--outdir %s holds output that this run did not write and cannot reuse: %s. Use a "
+            "new --outdir, or set BASELAYER_REAUTHOR=1 to author every layer again (it replaces "
+            "the files, hand edits included). Nothing was sent." % (outdir, "; ".join(stale)))
+
+
 def _supplied(pkg):
     s = {x["fact_id"] for x in pkg["singularities_verified"]}
     s |= {x["fact_id"] for x in pkg["singularities_unverified"]}
@@ -802,6 +865,7 @@ def _main():
     except _tc.MixedContractVersions as e:
         raise SystemExit("MIXED CONTRACT VERSIONS: %s" % e)
     refuse_duplicate_layers(groups)
+    refuse_stale_outputs(groups, a.outdir, a.model, a.effort, a.quote_gate)
     # QUOTE GATE: every supplied id is resolved against the database before any client exists,
     # so a wrong path or a missing fact refuses the run instead of passing claims unchecked.
     qgate, qinfo = None, None
@@ -837,9 +901,7 @@ def _main():
     # the estimate, bounds the run.
     global _GUARD
     def _shard_js(pk):
-        sh = pk["shard"]
-        return os.path.join(a.outdir, "%s.shard%02dof%02d.json"
-                            % (pk["layer"], sh["index"], sh["of"]))
+        return _shard_path(a.outdir, pk)
 
     def _is_done(pk):
         if os.environ.get("BASELAYER_REAUTHOR"):
@@ -947,7 +1009,8 @@ def _main():
                 sh = pk["shard"]
                 sp = _shard_js(pk)
                 _Ps = layer_prompt_parts(pk, a.quote_gate)
-                if os.path.exists(sp) and not os.environ.get("BASELAYER_REAUTHOR"):
+                reused = os.path.exists(sp) and not os.environ.get("BASELAYER_REAUTHOR")
+                if reused:
                     sd = json.load(open(sp, encoding="utf-8"))
                     print("  %-12s shard %d/%d already authored, reusing"
                           % (lay, sh["index"], sh["of"]), flush=True)
@@ -961,13 +1024,18 @@ def _main():
                     tin += i; tout += o
                     for k in susage:
                         susage[k] += lu.get(k, 0)
-                    json.dump(sd, open(sp, "w", encoding="utf-8"), indent=1)
+                    # the stamp first: a stop between the two leaves no shard to misread
+                    _write_json(sp[:-len(".json")] + ".stamp.json",
+                                _shard_stamp(pk, a.model, a.effort, a.quote_gate))
+                    _write_json(sp, sd)
                     print("  %-12s shard %d/%d authored: %d claims"
                           % (lay, sh["index"], sh["of"], len(sd.get("claims") or [])),
                           flush=True)
                 meta = {"index": sh["index"], "of": sh["of"], "leaf_range": sh["leaf_range"],
                         "prompt_hash": _tc.prompt_hash(chr(10).join(_Ps[:-1])),
-                        "input_hash": _tc.json_input_hash(pk)}
+                        "input_hash": _tc.json_input_hash(pk),
+                        # `usage` in the layer stamp counts this run's calls only
+                        **({"reused_from_earlier_run": True} if reused else {})}
                 done_parts.append((meta, sd))
                 shard_meta.append(meta)
             data = combine_shards(lay, done_parts)

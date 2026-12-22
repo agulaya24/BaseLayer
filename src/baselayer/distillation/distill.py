@@ -1897,6 +1897,47 @@ def check_output_paths(a):
                              "sent; no model call was made)." % (flag, path, parent))
 
 
+def load_checkpoint_leaves(path, chunks, leaf_common):
+    """The leaves of a --resume-from checkpoint, or SystemExit unless they are the first leaves
+    of THIS run. Leaves are matched to chunks by position, so a corpus that changed, or a
+    checkpoint of another layer, model or chunk size, would otherwise skip chunks nobody read
+    and count others twice, and the disposition figure would still read 100% (its denominator
+    is the ids found in the leaves)."""
+    try:
+        leaves = json.load(open(path, encoding="utf-8")).get("leaves") or []
+    except (OSError, ValueError, AttributeError) as e:
+        raise SystemExit("--resume-from %s cannot be read (%s). Nothing was sent." % (path, e))
+
+    def refuse(why):
+        raise SystemExit(
+            "--resume-from %s does not belong to this run: %s. Resume with the options and the "
+            "facts that wrote it, or drop --resume-from to start again. Nothing was sent."
+            % (path, why))
+    if len(leaves) > len(chunks):
+        refuse("it holds %d leaves and this run has %d chunks" % (len(leaves), len(chunks)))
+    for n, (leaf, (label, fs)) in enumerate(zip(leaves, chunks), 1):
+        st = leaf.get("_stamp") or {}
+        for key in ("layer", "model", "prompt_hash"):
+            if st.get(key) != leaf_common.get(key):
+                refuse("leaf %d has %s %s, this run has %s"
+                       % (n, key, st.get(key), leaf_common.get(key)))
+        if (leaf.get("_ids") != [r[0][:8] for r in fs]
+                or st.get("input_hash") != _tc.facts_input_hash((r[0], r[1]) for r in fs)):
+            refuse("leaf %d was written from other facts than chunk %d (%s) holds now"
+                   % (n, n, label))
+    return leaves
+
+
+def write_checkpoint(path, leaves, stats):
+    """Every paid leaf is in this one file, rewritten after each leaf: written beside it and
+    swapped in, so a stop in the middle of a write leaves the previous copy."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"leaves": leaves, "stats": {k: v for k, v in stats.items()
+                                               if not k.startswith("_")}}, fh)
+    os.replace(tmp, path)
+
+
 def _main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
@@ -1913,7 +1954,8 @@ def _main():
                          "arm, whose tree is not a layer; a warning is printed. Pass anchors, core "
                          "or predictions to build a layer.")
     ap.add_argument("--checkpoint", default="", help="write leaves here after every chunk")
-    ap.add_argument("--resume-from", default="", help="reload leaves from a checkpoint file")
+    ap.add_argument("--resume-from", default="", help="reload leaves from a checkpoint file; refused unless its leaves were written "
+                         "from this run's facts, layer, model and prompt")
     ap.add_argument("--write-provenance", action="store_true",
                     help="persist root citations to layer_claim_provenance so a claim-tracing query "
                          "can reach them. WRITES to the corpus db; off by default.")
@@ -1954,10 +1996,10 @@ def _main():
 
     ph, leaf_common = leaf_stamp_common(a.layer, a.model, contract_version, opts)
 
-    done = 0
-    if a.resume_from and os.path.exists(a.resume_from):
-        ck = json.load(open(a.resume_from, encoding="utf-8"))
-        done = len(ck.get("leaves") or [])
+    leaves, done = [], 0
+    if a.resume_from:
+        leaves = load_checkpoint_leaves(a.resume_from, chunks, leaf_common)
+        done = len(leaves)
         print("RESUMING: %d leaves already complete, %d remaining"
               % (done, len(chunks) - done), flush=True)
 
@@ -1987,8 +2029,6 @@ def _main():
     stats = {"in": 0, "out": 0, "parse_fail": [], "parse_fail_final": [],
              "repaired": [], "truncated": [], "schema_fail": [], "schema_repaired": [],
              "schema_fail_final": [], "_expect_ids": None}
-    leaves = (json.load(open(a.resume_from, encoding="utf-8"))["leaves"]
-              if (a.resume_from and os.path.exists(a.resume_from)) else [])
     t0 = time.time()
     for n, (label, fs) in enumerate(chunks, 1):
         if n <= done:
@@ -2012,9 +2052,7 @@ def _main():
         # CHECKPOINT. 631 chunks is hours of work; without this a transient failure at 380
         # throws away 380. Written after every leaf, resumed on restart by --resume-from.
         if a.checkpoint:
-            json.dump({"leaves": leaves, "stats": {k: v for k, v in stats.items()
-                                                   if not k.startswith("_")}},
-                      open(a.checkpoint, "w", encoding="utf-8"))
+            write_checkpoint(a.checkpoint, leaves, stats)
         print("  L1 %2d/%-2d %-30s n=%-4d themes=%-2d SING=%-2d contra=%-2d disp=%d/%d%s"
               % (n, len(chunks), label[:30], len(fs), len(d.get("themes") or []),
                  len(d.get("singularities") or []), len(d.get("contradictions") or []),

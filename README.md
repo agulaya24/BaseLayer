@@ -99,7 +99,7 @@ Run it on your own writing, or on writing by someone who has agreed to it. Choos
 **`baselayer run`** lets you try Base Layer and use the result in Claude Code today. The second line requires [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
 
 ```bash
-baselayer run chatgpt-export.zip     # or claude-export.json, a folder of journals, notes.md
+baselayer run chatgpt-export.zip     # or a Claude export, a folder of journals, notes.md
 claude mcp add --scope user --transport stdio base-layer -- baselayer-mcp
 ```
 
