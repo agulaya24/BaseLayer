@@ -2509,7 +2509,7 @@ def main():
     parser = argparse.ArgumentParser(
         prog="baselayer",
         description="Base Layer - Personal AI Memory System",
-        epilog="Learn more: https://github.com/baselayer-ai/baselayer",
+        epilog="Learn more: https://github.com/agulaya24/BaseLayer",
     )
     from baselayer import __version__
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2628,7 +2628,7 @@ def main():
     p_distill.add_argument("--partition", default="predicate",
                            choices=["predicate", "category", "predcat", "random", "semantic", "time"],
                            help="chunking strategy; `semantic` additionally needs scikit-learn "
-                                "(pip install baselayer[semantic])")
+                                "(pip install scikit-learn)")
     p_distill.add_argument("--seed", type=int, default=0)
     p_distill.add_argument("--layer", default=None,
                            choices=["anchors", "blind", "core", "predictions"],
