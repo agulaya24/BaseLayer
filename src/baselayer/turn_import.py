@@ -27,6 +27,7 @@ from pathlib import Path
 
 from baselayer import voice as V
 from baselayer.import_config import ImportConfig
+from baselayer.redaction import redact
 from baselayer.turns import TurnRow
 
 
@@ -95,6 +96,15 @@ def _content_text(content):
                 parts.append(b)
         return "\n".join(parts), n_tr
     return (str(content) if content else ""), 0
+
+
+def _title(text, limit):
+    """`text` cut to `limit` for a title. Secrets are masked, and counted, where the conversation
+    is written; but half a key no longer looks like one, so when the cut falls inside one it is
+    masked here, before the cut."""
+    text = text.strip()
+    cut, masked = text[:limit], redact(text)[0]
+    return cut if masked.startswith(redact(cut)[0]) else masked[:limit]
 
 
 def _assistant_text(content):
@@ -322,9 +332,10 @@ def build_claude_code_turns(path, ctx: ClaudeCodeContext, config: ImportConfig) 
             new_rows = flat
         add(new_rows)
 
-    res.title = (first_subject or "Claude Code Session").strip()[:100]
-    if len(res.title) > 80:
-        res.title = res.title[:77] + "..."
+    first_subject = (first_subject or "Claude Code Session").strip()
+    res.title = _title(first_subject, 80)
+    if len(first_subject) > 80:
+        res.title = _title(first_subject, 77) + "..."
     if stamps:
         res.created_at, res.updated_at = min(stamps), max(stamps)
     return res
@@ -370,7 +381,7 @@ def build_originless_queued_turns(path, ctx: ClaudeCodeContext, config: ImportCo
     if stamps:
         res.created_at, res.updated_at = min(stamps), max(stamps)
     first = next((r.text for r in res.rows if r.citable), None) or "Queued prompts"
-    res.title = first.strip()[:80]
+    res.title = _title(first, 80)
     return res
 
 
@@ -572,7 +583,7 @@ def build_history_turns(session_id, entries, config: ImportConfig) -> BuildResul
             res.rows.extend(rows)
             ordinal += 1
             if not res.title:
-                res.title = disp[:80]
+                res.title = _title(disp, 80)
     if stamps:
         res.created_at, res.updated_at = min(stamps), max(stamps)
     return res

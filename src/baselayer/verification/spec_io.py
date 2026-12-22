@@ -4,8 +4,8 @@ Two layouts are read:
   - distillation output: anchors.json / core.json / predictions.json, each {"claims": [...]}
     with id, name, statement, active_when, fact_ids, contested;
   - rendered markdown: anchors.md / core.md / predictions.md, or the served
-    *_v<N>.md files, with `## A1 NAME  (CONTESTED)` headings, an `*Active when:*`
-    line and `[F-xxxxxxxx]` evidence tags.
+    *_v<N>.md files, with `## A1 NAME  (CONTESTED)` headings or the static path's
+    `**A1. NAME**` ones, an `Active when:` line and `[F-xxxxxxxx]` evidence tags.
 
 Exactly one file per layer is selected. JSON wins when both exist, and the
 markdown is then compared against it (a divergence is a finding: the served text
@@ -22,6 +22,13 @@ from pathlib import Path
 LAYERS = ("anchors", "core", "predictions")
 
 _HEAD = re.compile(r"^##\s+([ACPM]\d+)\s+(.*?)\s*$")
+# What `baselayer run` / `author` write: the whole header bold, any text after it on the line
+# belonging to the claim (PREDICTIONS put the trigger there).
+_BOLD_HEAD = re.compile(r"^(?:#{2,4}\s+)?\*\*\s*([ACPM]\d+)\s*[^A-Za-z0-9\s]\s*(.+?)\s*\*\*\s*:?\s*(.*)$")
+# The rendered cited layers carry an Evidence line and this one with the same ids; the static
+# path writes only this one.
+_PROVENANCE = re.compile(r"^\W*provenance\s*:", re.I)
+_PROV_ID = re.compile(r"F-([0-9a-fA-F]{6,36})")
 _CONTESTED = re.compile(r"\(\s*CONTESTED\s*\)", re.I)
 _FACT_TAG = re.compile(r"\[F-([0-9a-fA-F]{6,36})\]")
 _ACTIVE = re.compile(r"^\*?\s*Active when:\s*\*?\s*(.*)$", re.I)
@@ -100,7 +107,7 @@ def parse_json_layer(path: Path, layer: str, label: str) -> list[Claim]:
 
 
 def parse_markdown_layer(text: str, layer: str, label: str, source_file: str = "") -> list[Claim]:
-    """Parse `## <ID> NAME` blocks. Text before the first claim heading (provenance
+    """Parse `## <ID> NAME` or `**<ID>. NAME**` blocks. Text before the first claim heading (provenance
     comments, the `## Injectable Block` marker, the layer preamble) is skipped."""
     claims: list[Claim] = []
     cur = None
@@ -112,9 +119,12 @@ def parse_markdown_layer(text: str, layer: str, label: str, source_file: str = "
         cid, head = cur
         contested = bool(_CONTESTED.search(head))
         name = _CONTESTED.sub("", head).strip()
-        stmt, active, fids = [], "", []
+        stmt, active, fids, listed = [], "", [], []
         for line in body:
             s = line.strip()
+            if _PROVENANCE.match(s):      # `provenance: [F-a, F-b]`: one bracket, a list of ids
+                listed += _PROV_ID.findall(s)
+                continue
             fids += _FACT_TAG.findall(s)
             a = _ACTIVE.match(s)
             if a:
@@ -124,14 +134,17 @@ def parse_markdown_layer(text: str, layer: str, label: str, source_file: str = "
                 continue
             stmt.append(s)
         claims.append(Claim(label=label, id=cid, layer=layer, name=name, statement=" ".join(stmt),
-                            active_when=active, fact_ids=list(fids), contested=contested,
+                            active_when=active, fact_ids=list(fids or listed), contested=contested,
                             source_file=source_file))
 
     for line in text.splitlines():
-        h = _HEAD.match(line)
+        h, b = _HEAD.match(line), _BOLD_HEAD.match(line.strip())
         if h:
             flush()
             cur, body = (h.group(1), h.group(2)), []
+        elif b:
+            flush()
+            cur, body = (b.group(1), b.group(2)), [b.group(3)]
         elif line.startswith("## ") or line.startswith("# "):
             flush()
             cur, body = None, []

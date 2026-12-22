@@ -122,16 +122,19 @@ def find_candidate_pairs(facts, embeddings, threshold=0.45):
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
     norms[norms == 0] = 1
     normalized = embeddings / norms
-    sim_matrix = normalized @ normalized.T
 
-    # Extract upper triangle pairs above minimum threshold
+    # Pairs (i < j) above the minimum threshold, a block of rows at a time: the whole matrix
+    # does not fit in memory at tens of thousands of facts.
     min_threshold = min(threshold, tension_pair_threshold)
-    tri_i, tri_j = np.triu_indices(n, k=1)
-    sims = sim_matrix[tri_i, tri_j]
-    mask = sims >= min_threshold
-    above_i = tri_i[mask]
-    above_j = tri_j[mask]
-    above_sims = sims[mask]
+    above_i, above_j, above_sims = [], [], []
+    for start in range(0, n, 1024):
+        block = normalized[start:start + 1024] @ normalized.T
+        bi, bj = np.nonzero(block >= min_threshold)
+        keep = bj > bi + start
+        above_i.append(bi[keep] + start)
+        above_j.append(bj[keep])
+        above_sims.append(block[bi[keep], bj[keep]])
+    above_i, above_j, above_sims = (np.concatenate(x) for x in (above_i, above_j, above_sims))
 
     candidates = []
     seen = set()
@@ -201,9 +204,13 @@ def find_candidate_pairs(facts, embeddings, threshold=0.45):
 
 # Pinned, not EXTRACTION_API_MODEL: extraction moved to Haiku 5.5 on 2026-10-19 on evidence about
 # extraction only. This classifier's 300-token budget is sized for a model that does not think,
-# and any failure below returns CONSISTENT, so following the extraction default would change
-# `baselayer run` step 5d without a measurement. Move it as its own decision.
+# so following the extraction default would change `baselayer run` step 5d without a measurement.
+# Move it as its own decision.
 CONTRADICTION_CLASSIFIER_MODEL = "claude-haiku-4-5-20251001"
+
+# A pair whose call failed or whose reply could not be read. Not one of the three verdicts: it
+# used to be returned as CONSISTENT, so a scan with a bad key reported "0 contradictions".
+NOT_CLASSIFIED = "NOT_CLASSIFIED"
 
 
 def classify_pair_haiku(fact_a_text, fact_b_text, pred_a, pred_b):
@@ -242,10 +249,11 @@ Return ONLY a JSON object:
         match = re.search(r'\{[^}]+\}', text)
         if match:
             return json.loads(match.group())
-    except (json.JSONDecodeError, AttributeError, Exception) as e:
-        pass
+        why = "the reply held no JSON object"
+    except Exception as e:  # noqa: BLE001 -- counted by the caller, never read as "no conflict"
+        why = f"{type(e).__name__}: {e}"
 
-    return {"verdict": "CONSISTENT", "reasoning": "parse_error", "confidence": 0.0}
+    return {"verdict": NOT_CLASSIFIED, "reasoning": why[:300], "confidence": 0.0}
 
 
 def classify_pair_ollama(fact_a_text, fact_b_text, pred_a, pred_b):
@@ -277,8 +285,9 @@ Return ONLY JSON: {{"verdict": "CONTRADICTION|TENSION|CONSISTENT", "reasoning": 
         resp.raise_for_status()
         text = resp.json()["response"].strip()
         return json.loads(text)
-    except (json.JSONDecodeError, KeyError, requests.RequestException):
-        return {"verdict": "CONSISTENT", "reasoning": "parse_error", "confidence": 0.0}
+    except (json.JSONDecodeError, KeyError, requests.RequestException) as e:
+        return {"verdict": NOT_CLASSIFIED, "reasoning": f"{type(e).__name__}: {e}"[:300],
+                "confidence": 0.0}
 
 
 def run_scan(backend="anthropic", max_pairs=50, threshold=0.45, save=False):
@@ -314,6 +323,7 @@ def run_scan(backend="anthropic", max_pairs=50, threshold=0.45, save=False):
         results = []
         contradictions = 0
         tensions = 0
+        unread = 0
 
         for i, pair in enumerate(candidates[:classify_count]):
             fa = pair["fact_a"]
@@ -322,7 +332,7 @@ def run_scan(backend="anthropic", max_pairs=50, threshold=0.45, save=False):
             pred_b = fb.get("predicate", "unknown")
 
             result = classify_fn(fa["fact_text"], fb["fact_text"], pred_a, pred_b)
-            verdict = result.get("verdict", "CONSISTENT")
+            verdict = result.get("verdict", NOT_CLASSIFIED)
 
             if verdict == "CONTRADICTION":
                 contradictions += 1
@@ -330,6 +340,9 @@ def run_scan(backend="anthropic", max_pairs=50, threshold=0.45, save=False):
             elif verdict == "TENSION":
                 tensions += 1
                 marker = "[~~]"
+            elif verdict == NOT_CLASSIFIED:
+                unread += 1
+                marker = "[??]"
             else:
                 marker = "[OK]"
 
@@ -381,7 +394,8 @@ def run_scan(backend="anthropic", max_pairs=50, threshold=0.45, save=False):
         print()
         print("=" * 60)
         print(f"RESULTS: {contradictions} contradictions, {tensions} tensions, "
-              f"{classify_count - contradictions - tensions} consistent")
+              f"{classify_count - contradictions - tensions - unread} consistent"
+              + (f", {unread} NOT CLASSIFIED (the call failed)" if unread else ""))
         print("=" * 60)
 
         if contradictions + tensions > 0:
@@ -399,6 +413,8 @@ def run_scan(backend="anthropic", max_pairs=50, threshold=0.45, save=False):
 
         if save:
             print(f"Saved {contradictions + tensions} findings to contradictions table.")
+        if unread == classify_count:
+            raise SystemExit(f"ERROR: no pair could be classified: {results[-1]['reasoning']}")
 
         return results
 

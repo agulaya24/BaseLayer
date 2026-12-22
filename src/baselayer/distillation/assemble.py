@@ -111,6 +111,15 @@ def assemble(trees, min_runs=None, allow_planted=False, allow_failed_leaves=Fals
     # under an unchanged name. What this package read is what gets hashed.
     tree_hashes = [_tc.json_input_hash({k: v for k, v in t.items() if k != "_path"})
                    for t in trees]
+    # The verified lane means "found again by another run". One tree given twice agrees with itself
+    # and would mark everything in it verified. (Two honest runs with the same settings share a
+    # run id and overwrite each other in the archive, so this also happens without a typo.)
+    twice = sorted({os.path.basename(str(t.get("_path") or "")) or h
+                    for t, h in zip(trees, tree_hashes) if tree_hashes.count(h) > 1})
+    if twice:
+        raise SystemExit("REFUSED: the same tree was given more than once (%s), so its agreement "
+                         "with itself would be counted as verification. Give each run once."
+                         % ", ".join(twice))
     stamp = _tc.artifact_stamp(
         "package", code_file=__file__, model=None, prompt_hash=None,
         input_hash=_tc.json_input_hash(sorted(tree_hashes)),

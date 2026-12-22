@@ -322,6 +322,16 @@ def test_backcheck_loads_results_never_runs_a_process_and_feeds_time_split(world
     assert cmd[-4:] == [str(root / "judge162.py"), "run", "--run-id", "full_1"]
 
 
+@pytest.mark.parametrize("verdict", [None, "", "suported", "I cannot judge this"])
+def test_backcheck_never_passes_a_claim_it_has_no_readable_verdict_for(world, verdict):
+    tmp, corpus, _ = world
+    root = write_backcheck(tmp / "bc", {"C1": (verdict, "within", {}), "C2": ("supported", "within", {})})
+    spec = make_spec(tmp / "spec", {"core": [cl("C1", [1]), cl("C2", [4])]})
+    b = by_claim(backcheck.run(ctx_for(tmp, corpus, spec, backcheck_results=str(root))))
+    assert b["g:C1"].status == "flag" and "no readable verdict" in b["g:C1"].reason
+    assert b["g:C2"].status == "pass"
+
+
 def test_backcheck_without_results_is_not_run_and_names_the_command(world, tmp_path):
     tmp, corpus, _ = world
     spec = make_spec(tmp / "spec", {"core": [cl("C1", [1])]})

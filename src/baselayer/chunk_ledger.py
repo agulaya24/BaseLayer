@@ -178,6 +178,15 @@ def ensure_ledger(conn) -> int:
             and _has_column(conn, REVIEWS_TABLE, "block_id")):
         _ensure_side_tables(conn)
         changed = True
+    # A split row whose parts were never recorded: a run stopped between marking the chunk
+    # split and writing its parts (before they were written together). Its text was never
+    # extracted, and a split row reads as settled everywhere, so it is reopened here.
+    if conn.execute(
+            f"UPDATE {LEDGER_TABLE} SET status = 'failed', updated_at = ?, last_error = "
+            f"'split_without_parts: stopped before its parts were recorded' "
+            f"WHERE status = 'split' AND NOT EXISTS (SELECT 1 FROM {LEDGER_TABLE} p "
+            f"WHERE p.parent_id = {LEDGER_TABLE}.block_id)", (time.time(),)).rowcount:
+        changed = True
     migrated = 0
     if table_exists(conn, OLD_FAILED_TABLE):
         changed = True

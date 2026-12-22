@@ -131,6 +131,10 @@ def make_spec(d: Path, layers: dict):
         (d / f"{layer}.json").write_text(json.dumps({"layer": layer, "preamble": "", "claims": claims}), encoding="utf-8")
 
 
+# default_spec plants unresolved citations, so a completed run over it exits 1 (never 0).
+BROKEN = 1
+
+
 def default_spec(d: Path):
     make_spec(d, {
         "anchors": [claim("A1", "WATER EARLY", [LIVE, LIVE2], active="Any garden task with lasting consequence", contested=True),
@@ -354,7 +358,7 @@ def test_full_run_leaves_wal_corpus_byte_identical(tmp_path, pending):
     before = dir_state(corpus)
     out = tmp_path / "out"
     rc = vrun.main([str(spec_dir), "--label", "t", "--corpus", str(corpus), "--out", str(out)], rater=None)
-    assert rc == 0
+    assert rc == BROKEN
     assert dir_state(corpus) == before
     rep = json.loads((out / "t.verification.json").read_text(encoding="utf-8"))
     mode = rep["meta"]["corpus"]["open_mode"]
@@ -376,7 +380,7 @@ def test_out_guard(world):
     (served / "identity_layers").mkdir(parents=True)
     with pytest.raises(ValueError):
         vrun.main([str(spec_dir), *base, "--out", str(served / "verify")])
-    assert vrun.main([str(spec_dir), *base, "--out", str(tmp / "reports")]) == 0   # clean control
+    assert vrun.main([str(spec_dir), *base, "--out", str(tmp / "reports")]) == BROKEN   # clean control
 
 
 # ---------------------------------------------------------------- raters
@@ -412,6 +416,11 @@ def test_cli_rater_command_and_provenance(tmp_path):
     assert pv["blind"] is False and "CLAUDE.md" in pv["blind_channel"] and pv["probe"] == "not_run"
 
 
+# what a child with nothing loaded answers to the probe
+EMPTY_CONTEXT = json.dumps({"people_named": [], "email_addresses": [], "headings": [],
+                            "behavioural_specification": "", "project_instructions": "", "mcp_servers": []})
+
+
 def test_probe_sets_blind_only_when_clean(tmp_path):
     cwd = tmp_path / "n"
     cwd.mkdir()
@@ -419,7 +428,7 @@ def test_probe_sets_blind_only_when_clean(tmp_path):
     r.complete = lambda p: __import__("baselayer.verification.raters", fromlist=["Reply"]).Reply(text='{"people_named": ["Jane Roe"]}')
     run_probe(r, ["Jane Roe"], tmp_path / "probe.json")
     assert r.provenance()["blind"] is False and (tmp_path / "probe.json").exists()
-    r.complete = lambda p: __import__("baselayer.verification.raters", fromlist=["Reply"]).Reply(text='{"people_named": []}')
+    r.complete = lambda p: __import__("baselayer.verification.raters", fromlist=["Reply"]).Reply(text=EMPTY_CONTEXT)
     run_probe(r, ["Jane Roe"], tmp_path / "probe.json")
     assert r.provenance()["blind"] is True
     assert "Jane Roe" not in (tmp_path / "probe.json").read_text().split('"answer"')[0]
@@ -430,7 +439,7 @@ def test_dry_run_calls_no_model_and_prices(world, capsys):
     tmp, corpus, spec_dir = world
     fake = FakeRater(lambda p: "{}")
     rc = vrun.main([str(spec_dir), "--label", "t", "--corpus", str(corpus), "--out", str(tmp / "o")], rater=fake)
-    assert rc == 0 and fake.prompts == []
+    assert rc == BROKEN and fake.prompts == []
     assert "estimate" in capsys.readouterr().out
     rep = json.loads((tmp / "o" / "t.verification.json").read_text(encoding="utf-8"))
     assert rep["meta"]["model"]["status"] == "dry_run"
@@ -514,7 +523,7 @@ def run_fake(tmp, corpus, spec_dir, judge, extra=(), out_name="o"):
 def test_model_clean_control_raises_no_model_findings(world):
     tmp, corpus, spec_dir = world
     rc, rep, fake = run_fake(tmp, corpus, spec_dir, ScriptedJudge())
-    assert rc == 0 and fake.prompts
+    assert rc == BROKEN and fake.prompts
     model = [f for f in rep["findings"] if f["kind"] == "model" and f["severity"] != "info"]
     assert model == []
     assert rep["meta"]["model"]["status"] == "ran" and rep["meta"]["model"]["rater"]["rater"] == "fake"
@@ -623,7 +632,7 @@ def test_raw_replies_are_reused_only_for_identical_prompt_and_rater(world):
     def boom(prompt):
         raise AssertionError("should have been answered from the stored raw reply")
     rc, rep, fake = run_fake(tmp, corpus, spec_dir, boom, ["--checks", "support"])
-    assert rc == 0 and fake.prompts == []
+    assert rc == BROKEN and fake.prompts == []
     # change one claim's statement: exactly that task's prompt changes and it alone is re-asked
     d = json.loads((spec_dir / "core.json").read_text(encoding="utf-8"))
     d["claims"][0]["statement"] = "A different statement."
@@ -658,11 +667,11 @@ def test_served_database_is_always_snapshotted(tmp_path, monkeypatch):
     default_spec(spec_dir)
     before = dir_state(data)
     args = [str(spec_dir), "--label", "t", "--corpus", str(db)]
-    assert vrun.main(args + ["--out", str(tmp_path / "o1")]) == 0          # control: not served, not forced
+    assert vrun.main(args + ["--out", str(tmp_path / "o1")]) == BROKEN          # control: not served, not forced
     rep = json.loads((tmp_path / "o1" / "t.verification.json").read_text(encoding="utf-8"))
     assert rep["meta"]["corpus"]["open_mode"].startswith("immutable")
     monkeypatch.setattr(config, "DATABASE_FILE", db)
-    assert vrun.main(args + ["--out", str(tmp_path / "o2")]) == 0
+    assert vrun.main(args + ["--out", str(tmp_path / "o2")]) == BROKEN
     rep = json.loads((tmp_path / "o2" / "t.verification.json").read_text(encoding="utf-8"))
     assert rep["meta"]["corpus"]["open_mode"].startswith("snapshot copy under --out (forced")
     assert dir_state(data) == before

@@ -16,9 +16,12 @@ keywords = ["ai", "llm", "claude", "anthropic", "mcp", "ai-personalization", "ai
 
 dependencies = [
     "anthropic~=0.45",
-    "chromadb~=0.6",
+    # Upper bounds chosen so that every supported Python has prebuilt Windows wheels: chromadb 0.6
+    # needs chroma-hnswlib, which has none for Python 3.12+, and numpy 1.26 has none for 3.13. A
+    # store written by chromadb 0.6 opens under 1.x (checked 2026-12-22, 0.6.3 and 1.5.9).
+    "chromadb>=0.6,<2",
     "sentence-transformers~=3.0",
-    "numpy~=1.26",
+    "numpy>=1.26,<3",
     "python-docx~=0.8",
     "requests~=2.31",
     "httpx>=0.24",

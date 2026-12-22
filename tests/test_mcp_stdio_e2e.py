@@ -60,9 +60,7 @@ def _converse(env, cwd, calls, want, err_path, timeout=120, nudge=True):
     passes, or the server exits), then close stdin. Returns (stdout lines, ids seen).
 
     nudge: after 3 s with no output, send a ping (ids from 1000), as a live client would send
-    its next message. On Windows the first recall_memories call stalls until stdin receives
-    more input (see test_recall_replies_with_no_further_input); the ping lets this test check
-    the protocol stream anyway, and that defect is pinned by its own test."""
+    its next message."""
     with open(err_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(
             [sys.executable, "-c", "from baselayer.mcp_server import main; main()"],
@@ -166,14 +164,10 @@ def test_stdio_server_speaks_only_json_rpc_on_stdout(server_env):
     assert (home / ".baselayer" / "sessions").exists()   # written under tmp, not real home
 
 
-@pytest.mark.xfail(sys.platform == "win32", strict=True,
-                   reason="known defect: on Windows the first recall_memories call imports the "
-                          "embedding stack while the transport's reader thread is blocked reading "
-                          "stdin, and the import stalls until stdin receives more input (shown by "
-                          "pre-importing sentence_transformers before the transport starts, which "
-                          "removes the stall). A client that waits for the reply never gets it.")
 def test_recall_replies_with_no_further_input(server_env):
-    """recall_memories must reply while stdin stays open and nothing more is sent."""
+    """recall_memories must reply while stdin stays open and nothing more is sent. On Windows it
+    never did: the first call loads the embedding stack, which waited behind the transport's
+    pending read of stdin (mcp_server._free_the_stdin_descriptor)."""
     pytest.importorskip("sentence_transformers")
     env, home = server_env
     calls = [

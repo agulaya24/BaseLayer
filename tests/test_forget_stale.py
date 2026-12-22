@@ -115,7 +115,7 @@ def test_regenerating_the_layers_clears_the_warning(root_with_fact):
 def test_forget_of_an_unknown_fact_writes_no_marker(root_with_fact):
     root = root_with_fact
     r = run_cli(["forget", "--fact", "no-such-fact"], root)
-    assert r.returncode == 0
+    assert r.returncode == 1
     assert not (_layers_dir(root) / MARKER_NAME).exists()
     assert "stale" not in run_cli(["stats"], root).stdout.lower()
 

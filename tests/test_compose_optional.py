@@ -77,6 +77,7 @@ def test_run_authors_the_layers_and_does_not_compose(monkeypatch, tmp_path):
     c = sqlite3.connect(db)
     c.execute("CREATE TABLE conversations (id TEXT)")
     c.execute("INSERT INTO conversations VALUES ('c1')")
+    c.execute("CREATE TABLE extraction_log (conversation_id TEXT, facts_extracted INT)")
     c.commit()
     c.close()
     src = tmp_path / "export.json"

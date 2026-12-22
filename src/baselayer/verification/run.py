@@ -425,7 +425,25 @@ def execute(a: argparse.Namespace, rater: Rater | None = None) -> int:
             print(f"  {n:<12} {r.status:<8} pass {c['pass']:>4}  flag {c['flag']:>4}  fail {c['fail']:>4}  {r.reason[:80]}")
     failed = model_meta.get("failed_tasks") or []
     errored = [n for n, r in mod_runs.items() if r.status == "error"]
-    return 2 if failed or errored else 0
+    empty = [f["detail"] for f in spec.load_findings if f["check"] == "layer_empty"]
+    if not spec.claims:
+        print(f"ERROR: no claim was read from {spec.spec_dir}, so nothing was verified.")
+    elif empty:
+        print(f"ERROR: a layer file held no readable claim, so it was not verified: {'; '.join(empty)}")
+    if failed or errored or empty or not spec.claims:
+        return 2
+    broken = collections.Counter(f["check"] for f in findings if f["check"] in BROKEN_SPEC_CHECKS)
+    if broken:
+        print("ERROR: the specification is broken: "
+              + ", ".join(f"{k} {n}" for k, n in sorted(broken.items())) + ". See the report.")
+        return 1
+    return 0
+
+
+# Findings that make a specification untraceable whatever a reader thinks of its content: exit 1.
+# Every other finding is for the reader and leaves the exit code at 0.
+BROKEN_SPEC_CHECKS = ("unresolved_citation", "no_citations", "duplicate_claim_id",
+                      "corpus_changed_during_run")
 
 
 def run_model_checks(a, spec, profiles, corpus, tasks, rater, raw_dir, findings, checks) -> dict:

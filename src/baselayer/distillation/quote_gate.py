@@ -224,10 +224,10 @@ class QuoteGate:
     def check(self, claims, supplied):
         """Findings for every quote not found in the spans of the facts its claim cites."""
         bad = []
-        supplied = {s.lstrip("F-").strip("[]") for s in supplied}
+        supplied = {_tc.bare_fact_id(s) for s in supplied}
         pos = {id(c): i for i, c in enumerate(claims)}
         for c, f, q, n in self.phrases(claims):
-            cited = [x.lstrip("F-").strip("[]") for x in c.get("fact_ids") or []]
+            cited = [_tc.bare_fact_id(x) for x in c.get("fact_ids") or []]
             if self._in(cited, n):
                 continue
             holders = self._holders(supplied - set(cited), n)
@@ -279,7 +279,7 @@ class QuoteGate:
             if c is None:
                 continue
             ids = c.setdefault("fact_ids", [])
-            have = {x.lstrip("F-").strip("[]") for x in ids}
+            have = {_tc.bare_fact_id(x) for x in ids}
             for sid in fd.source_ids:
                 if sid not in have:
                     ids.append("F-%s" % sid)

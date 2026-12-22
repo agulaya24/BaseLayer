@@ -171,7 +171,8 @@ collected from the leaves mechanically.
   The file's sha256 and counts are stamped on the tree.
 - `--include-other-subjects`: admit facts about other people, labelled as context. Excluded by
   default and counted either way.
-- `--checkpoint FILE` writes leaves after every chunk; `--resume-from FILE` reloads them.
+- `--checkpoint FILE` writes leaves after every chunk; `--resume-from FILE` reloads them, and
+  stops if they were written from other facts, or with another layer, model or prompt.
   `--limit-chunks N` stops early and stamps the tree `PARTIAL_RUN`.
 - `--write-provenance` writes root citations into the corpus database. Off by default.
 - Create the directories for `--out` and `--checkpoint` before the run. `distill` checks that
@@ -235,6 +236,10 @@ reads the corpus read-only and writes only `--out`. By default it is a dry run: 
 check runs (citation resolution, a re-check of every evidence span against its turn, voice, stamps,
 duplicates, trigger groups, grounding, practice), and the model-judged checks (support, voice,
 fidelity, cross, adjudicate) are built and priced but not sent.
+
+It exits 1 when a citation is missing or does not resolve, a claim id repeats, or the corpus
+changed during the run; 2 when something could not be checked (no claim read from a layer file, a
+check or model call that failed); 0 otherwise. Every other finding is in the report only.
 
 `--run-model` sends them, through one of two raters:
 

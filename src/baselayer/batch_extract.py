@@ -59,6 +59,8 @@ from baselayer.extract_facts import (
     _ensure_structured_columns,
     find_similar_facts,
     make_audn_decision,
+    audn_update_target,
+    audn_update_text,
     response_text,
     _strip_json_fences,
     ExtractionResponseError,
@@ -861,7 +863,7 @@ def _process_legacy_result(conn, result, custom_id, chunk_meta, batch_id, *, col
             continue
 
         # AUDN dedup against growing collection
-        similar = find_similar_facts(fact_text, collection, embed_model)
+        similar = find_similar_facts(fact_text, collection, embed_model, conn=conn)
         audn = make_audn_decision(fact_text, similar)
 
         if audn["action"] == "NOOP":
@@ -869,9 +871,11 @@ def _process_legacy_result(conn, result, custom_id, chunk_meta, batch_id, *, col
             continue
 
         supersedes_id = None
-        if audn["action"] == "UPDATE" and similar:
-            supersedes_id = similar[0].get("fact_id")
-            fact_text = audn.get("updated_fact", fact_text)
+        if audn["action"] == "UPDATE":
+            # Same rule as the sequential paths (review H1): the nearest hit, never across
+            # a predicate change; the merged text only when something is superseded.
+            supersedes_id = audn_update_target(conn, similar, fact_data.get("predicate"))
+            fact_text = audn_update_text(conn, supersedes_id, audn, fact_text)
 
         fact_id = store_fact(
             conn,
@@ -1085,7 +1089,9 @@ def _process_turn_conversation(conn, conv_id, items, batch_id, *, stamps, collec
                 record.c["conversation_errors"] += 1
                 print(f"  ERROR (model phase) on '{title[:40]}': {e}")
                 break
-    runner.finish()
+    # The turns may have grown since the submit; the chunks cover only the first n_turns.
+    submitted = [meta["n_turns"] for _cid, meta, _r in items if meta.get("n_turns")]
+    runner.finish(min(submitted) if submitted else None)
     counts["facts"] += runner.stored
     counts["errors"] += (record.c["chunks_failed_open"] + record.c["chunks_quarantined"]
                          - open_before)
@@ -1099,7 +1105,7 @@ def run_process(resume=False):
     state = _load_batch_state()
     if not state:
         print("No active batch found. Run --submit first.")
-        return
+        raise SystemExit(1)
 
     batch_id = state["batch_id"]
     chunk_map = state.get("chunk_map", {})
@@ -1113,13 +1119,13 @@ def run_process(resume=False):
     try:
         batch = client.messages.batches.retrieve(batch_id)
     except Exception as e:
-        print(f"ERROR: Could not retrieve batch: {e}")
-        return
+        print(f"ERROR: Could not retrieve batch: {e}. Nothing was processed.")
+        raise SystemExit(1)
 
     if batch.processing_status != "ended":
-        print(f"Batch not yet complete. Status: {batch.processing_status}")
+        print(f"Batch not yet complete. Status: {batch.processing_status}. Nothing was processed.")
         print(f"Run --status for details.")
-        return
+        raise SystemExit(1)
 
     counts = batch.request_counts
     print("=" * 70)

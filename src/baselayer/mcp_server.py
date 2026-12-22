@@ -46,6 +46,7 @@ Usage:
 """
 
 import sys
+import io
 import os
 import json
 import atexit
@@ -561,7 +562,7 @@ def search_facts(query: str, limit: int = 15) -> str:
     if not DATABASE_FILE.exists():
         return "No memory database found. Run: baselayer init"
 
-    limit = min(limit, 100)
+    limit = max(1, min(limit, 100))        # SQLite reads a negative limit as no limit
 
     with contextlib.closing(get_db()) as conn:
         rows = None
@@ -664,8 +665,8 @@ def trace_claim(claim_id: str) -> str:
         # naming the column on an older database would raise.
         fact_cols = {c[1] for c in conn.execute("PRAGMA table_info(memory_facts)").fetchall()}
         spans_col = ", f.evidence_spans" if "evidence_spans" in fact_cols else ""
-        # `forget` marks a fact superseded_by = 'user_forget' and leaves the claim's provenance
-        # rows until the layers are regenerated. Such a fact is not served: not its text, its
+        # `forget` marks a fact superseded_by = 'user_forget', `review` 'user_review', and both
+        # leave the claim's provenance rows until the layers are regenerated. Such a fact is not served: not its text, its
         # quoted words or its source. AUDN supersession (a newer fact) is history and stays.
         forgot_col = ", f.superseded_by" if "superseded_by" in fact_cols else ""
         # Get provenance entries for this claim
@@ -694,7 +695,7 @@ def trace_claim(claim_id: str) -> str:
         ]
 
         for r in rows:
-            if forgot_col and r["superseded_by"] == "user_forget":
+            if forgot_col and r["superseded_by"] in ("user_forget", "user_review"):
                 lines.append(f"  [{r['rank_in_claim']}] (hidden: forgotten by the user; "
                              f"regenerate the layers to drop it from this claim)")
                 continue
@@ -769,7 +770,7 @@ def get_stats() -> str:
     if sources:
         lines.append("\n  Sources:")
         for s in sources:
-            lines.append(f"    {s['source']:15s} {s['cnt']:,}")
+            lines.append(f"    {s['source'] or 'unknown':15s} {s['cnt']:,}")
 
     stale = _stale_spec_files()
     if stale:
@@ -923,7 +924,7 @@ def get_call_log(limit: int = 50, name_filter: str = "") -> str:
     if not entries:
         return "No MCP calls recorded yet in this session."
 
-    entries = entries[-limit:]
+    entries = entries[-max(1, limit):]     # [-0:] is the whole log
     by_name: dict[str, int] = {}
     for e in entries:
         by_name[e["name"]] = by_name.get(e["name"], 0) + 1
@@ -949,8 +950,29 @@ def get_call_log(limit: int = 50, name_filter: str = "") -> str:
 # ENTRY POINT
 # ==========================================================================
 
+def _free_the_stdin_descriptor():
+    """Windows only: read the protocol from a private copy of stdin, and leave NUL in its place.
+
+    The transport keeps one thread waiting on stdin. Loading the embedding stack (torch) on the
+    first recall_memories call touches descriptor 0, and Windows makes that wait behind the
+    pending read, so the tool did not answer until the client happened to send something else. A
+    client waiting for the answer sends nothing, and the call never came back."""
+    if sys.platform != "win32":
+        return
+    try:
+        private = os.dup(0)
+        nul = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(nul, 0)
+        os.close(nul)
+    except OSError as e:
+        logger.warning("Could not set stdin aside (%s); the first recall_memories may stall.", e)
+        return
+    sys.stdin = io.TextIOWrapper(os.fdopen(private, "rb"), encoding="utf-8")
+
+
 def main():
     """Run the MCP server (stdio transport)."""
+    _free_the_stdin_descriptor()
     _init_session()
     atexit.register(_cleanup_session)
     logger.info(f"Starting Base Layer MCP server...")

@@ -1142,6 +1142,12 @@ def facts_input_hash(rows) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+def bare_fact_id(cited) -> str:
+    """The fact id in a citation, however the model wrote it: abcd1234, F-abcd1234, [F-abcd1234]
+    or [abcd1234]. The evidence shows ids as [F-...], so that is the form a model copies."""
+    return str(cited).strip().strip("[]").strip().removeprefix("F-")
+
+
 def json_input_hash(obj) -> str:
     """Hash of a JSON-serialisable input (a tree, a package), key order ignored."""
     blob = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"),

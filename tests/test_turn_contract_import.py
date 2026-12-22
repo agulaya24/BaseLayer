@@ -358,6 +358,30 @@ def test_fork_copy_is_marked_duplicate_not_double_counted(env):
     assert user_messages(env.conn).count("pick the cheaper vendor") == 1
 
 
+def test_a_fork_imported_after_the_original_file_is_gone_is_still_a_duplicate(env):
+    """Claude Code deletes old transcripts. The original's turns are in the database; the copy in
+    a fork used to become a second citable turn, so the same words gave facts twice."""
+    shared = typed("pick the cheaper vendor", "sess-orig")
+    p = write_session(env.projects, "sess-orig", [shared])
+    cc_import(env)
+    p.unlink()
+    write_session(env.projects, "sess-fork", [dict(shared), typed("new line", "sess-fork")])
+    cc_import(env)
+    fork = turns(env.conn, "sess-fork")
+    assert fork[0]["duplicate_of"] == "sess-orig" and fork[1]["duplicate_of"] is None
+    assert turns(env.conn, "sess-orig")[0]["duplicate_of"] is None
+
+
+def test_a_key_cut_by_the_title_length_does_not_survive_in_the_title(env):
+    """Titles go into every extraction prompt. Cut first, half a key was not recognised as one."""
+    key = "gh" + "p_" + "a1B2" * 10                       # shaped like a token, not one
+    write_session(env.projects, "sess-key", [typed("please check why this " + "x" * 30 + " "
+                                                   + key, "sess-key")])
+    cc_import(env)
+    title = env.conn.execute("SELECT title FROM conversations").fetchone()[0]
+    assert "a1B2" not in title and "REDACTED" in title
+
+
 # --------------------------------------------------------------------------- exclusion
 
 def test_excluded_conversation_is_not_imported(env):
